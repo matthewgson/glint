@@ -1,0 +1,23 @@
+# Glint — notes for Claude
+
+Rust workspace: `crates/glint-core` (engine, testable) + `crates/glint-app` (AppKit via objc2 0.6 / objc2-app-kit 0.3). See docs/ARCHITECTURE.md.
+
+- Test: `cargo test --workspace`. Benchmark: `cargo run --release -p glint-core --example bench -- [root] [queries…]`.
+- Bundle: `scripts/bundle.sh [--install]`.
+- `target/` lives in Dropbox and is marked `com.dropbox.ignored`; if it is ever deleted, re-run `xattr -w com.dropbox.ignored 1 target` after recreating it.
+
+## Testing the UI without disturbing the user
+
+The panel is a non-activating key panel: when shown normally it **takes the user's keystrokes** from whatever app they're in. Never launch it normally for automated checks while the user is working. Use passive mode:
+
+```sh
+GLINT_DEBUG=1 GLINT_DEBUG_PIN=1 GLINT_DEBUG_QUERY="saf" target/debug/glint
+```
+
+`GLINT_DEBUG_PIN` shows the panel without focus or hotkey and never auto-hides. Capture just its window with `screencapture -x -o -l<windowid>` (window id via `CGWindowListCopyWindowInfo`, owner "glint"). Stop only the instance you started.
+
+## objc2 gotchas seen here
+
+- `define_class!` uses `#[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]`; init via `msg_send![super(Self::alloc(mtm).set_ivars(..)), initWith…]`.
+- Views don't clip to bounds by default since macOS 14: call `setClipsToBounds(true)`.
+- objc2 checks message encodings in debug builds; avoid passing raw `CGColorRef` via `msg_send!` (use `NSBox` custom fill/border instead of layer colors).

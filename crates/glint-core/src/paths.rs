@@ -1,0 +1,79 @@
+//! Small path helpers shared by the engine and the UI.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub fn home() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")))
+}
+
+/// `~/foo` → `/Users/me/foo`. Anything else is returned unchanged.
+pub fn expand(p: &str) -> PathBuf {
+    if p == "~" {
+        home().to_path_buf()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        home().join(rest)
+    } else {
+        PathBuf::from(p)
+    }
+}
+
+static ALIASES: OnceLock<Vec<(PathBuf, String)>> = OnceLock::new();
+
+/// Register display aliases, e.g. a Dropbox root on another volume shown as
+/// `Dropbox`. Call once at startup; later calls are ignored.
+pub fn set_aliases(aliases: Vec<(PathBuf, String)>) {
+    let _ = ALIASES.set(aliases);
+}
+
+/// `/Users/me/foo` → `~/foo`, for compact display. Registered aliases win.
+/// This is display-only: [`expand`] does not reverse aliases, so never use
+/// the output of `abbreviate` as a path unless no alias applies.
+pub fn abbreviate(p: &Path) -> String {
+    if let Some(aliases) = ALIASES.get() {
+        for (root, name) in aliases {
+            if let Ok(rest) = p.strip_prefix(root) {
+                return if rest.as_os_str().is_empty() { name.clone() } else { format!("{name}/{}", rest.display()) };
+            }
+        }
+    }
+    tilde(p)
+}
+
+/// Like [`abbreviate`] but reversible with [`expand`] (only `~` substitution).
+pub fn tilde(p: &Path) -> String {
+    match p.strip_prefix(home()) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+/// Where Glint keeps its state (frecency database, lock file).
+pub fn data_dir() -> PathBuf {
+    let dir = dirs::data_dir()
+        .unwrap_or_else(|| home().join("Library/Application Support"))
+        .join("Glint");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// `~/.config/glint`: the conventional spot CLI-minded users look first.
+pub fn config_dir() -> PathBuf {
+    home().join(".config/glint")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip() {
+        let p = expand("~/Documents/x.txt");
+        assert!(p.is_absolute());
+        assert_eq!(abbreviate(&p), "~/Documents/x.txt");
+        assert_eq!(abbreviate(home()), "~");
+        assert_eq!(expand("/tmp"), PathBuf::from("/tmp"));
+    }
+}

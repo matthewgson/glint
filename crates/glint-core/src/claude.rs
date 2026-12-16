@@ -1,0 +1,263 @@
+//! Bridge to the Claude Code CLI.
+//!
+//! Glint runs `claude -p <prompt> --output-format stream-json --verbose
+//! --include-partial-messages` and turns the event stream into a handful of
+//! UI-friendly [`Event`]s. Follow-up questions pass `--resume <session_id>`,
+//! so a conversation in the panel is a real Claude Code session that can be
+//! continued in a terminal with `claude --resume <id>`.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::Value;
+
+use crate::config::ClaudeConfig;
+use crate::paths;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A chunk of assistant text, to append.
+    Text(String),
+    /// Claude started a new assistant message after earlier output (e.g.
+    /// after a tool call); the UI should start a new paragraph.
+    MessageBreak,
+    /// Claude is using a tool. `detail` is a one-line summary (command, path, query...).
+    ToolUse { name: String, detail: String },
+    /// The run finished.
+    Done { session_id: Option<String>, cost_usd: Option<f64>, duration_ms: Option<u64>, is_error: bool },
+    /// The process could not start or died; human-readable.
+    Error(String),
+}
+
+pub struct Request {
+    pub prompt: String,
+    /// Resume this session (follow-up question).
+    pub session_id: Option<String>,
+    pub cwd: PathBuf,
+}
+
+/// A running `claude` process. Dropping it does not kill it; call [`Handle::cancel`].
+#[derive(Clone)]
+pub struct Handle {
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Handle {
+    pub fn cancel(&self) {
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// GUI apps launched from Finder/launchd get a minimal `PATH`. Ask the
+/// user's login shell for the real one once, so `claude` and the tools it
+/// runs (git, node, python...) behave like they do in a terminal.
+pub fn login_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let from_shell = Command::new(&shell)
+            .args(["-l", "-c", "printf '%s' \"$PATH\""])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .filter(|p| !p.trim().is_empty());
+        let mut path = from_shell.unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+        let home = paths::home();
+        for extra in [
+            home.join(".local/bin"),
+            home.join(".claude/local"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ] {
+            let extra = extra.to_string_lossy();
+            if !path.split(':').any(|p| p == extra) {
+                path.push(':');
+                path.push_str(&extra);
+            }
+        }
+        path
+    })
+}
+
+/// Locate the `claude` binary.
+pub fn find_binary(cfg: &ClaudeConfig) -> Option<PathBuf> {
+    if !cfg.binary.is_empty() {
+        let p = paths::expand(&cfg.binary);
+        return p.exists().then_some(p);
+    }
+    login_path().split(':').map(|dir| Path::new(dir).join("claude")).find(|p| p.is_file())
+}
+
+/// Start a question. `on_event` is called from a background thread.
+pub fn ask(
+    cfg: &ClaudeConfig,
+    req: Request,
+    on_event: impl Fn(Event) + Send + 'static,
+) -> Result<Handle, String> {
+    let binary = find_binary(cfg).ok_or_else(|| {
+        "Couldn't find the `claude` CLI. Install Claude Code (https://claude.com/claude-code) \
+         or set [claude] binary in ~/.config/glint/config.toml."
+            .to_string()
+    })?;
+
+    let mut cmd = Command::new(binary);
+    cmd.arg("-p")
+        .arg(&req.prompt)
+        .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+    if let Some(id) = &req.session_id {
+        cmd.args(["--resume", id]);
+    }
+    if !cfg.model.is_empty() {
+        cmd.args(["--model", &cfg.model]);
+    }
+    if !cfg.permission_mode.is_empty() {
+        cmd.args(["--permission-mode", &cfg.permission_mode]);
+    }
+    if !cfg.allowed_tools.is_empty() {
+        cmd.arg("--allowed-tools").args(&cfg.allowed_tools);
+    }
+    if !cfg.append_system_prompt.is_empty() {
+        cmd.args(["--append-system-prompt", &cfg.append_system_prompt]);
+    }
+    cmd.current_dir(&req.cwd)
+        .env("PATH", login_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to start claude: {e}"))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let handle = Handle { child: Arc::new(Mutex::new(Some(child))) };
+    let reaper = handle.clone();
+
+    std::thread::Builder::new()
+        .name("glint-claude".into())
+        .spawn(move || {
+            let mut parser = StreamParser::default();
+            let mut finished = false;
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                for ev in parser.feed(&line) {
+                    finished |= matches!(ev, Event::Done { .. });
+                    on_event(ev);
+                }
+            }
+            let status = reaper.child.lock().unwrap().take().map(|mut c| c.wait());
+            if !finished {
+                let mut err = String::new();
+                let _ = stderr.read_to_string(&mut err);
+                match status {
+                    // `None` means the run was cancelled by the user.
+                    None => on_event(Event::Done { session_id: parser.session_id, cost_usd: None, duration_ms: None, is_error: false }),
+                    Some(_) => on_event(Event::Error(if err.trim().is_empty() {
+                        "claude exited without a result.".into()
+                    } else {
+                        err.trim().to_string()
+                    })),
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(handle)
+}
+
+/// Turns stream-json lines into [`Event`]s. Separate from the process
+/// plumbing so it can be tested against recorded output.
+#[derive(Default)]
+pub struct StreamParser {
+    pub session_id: Option<String>,
+    emitted_text: bool,
+}
+
+impl StreamParser {
+    pub fn feed(&mut self, line: &str) -> Vec<Event> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+        if self.session_id.is_none() {
+            if let Some(id) = v.get("session_id").and_then(Value::as_str) {
+                self.session_id = Some(id.to_string());
+            }
+        }
+        let mut out = Vec::new();
+        match v.get("type").and_then(Value::as_str) {
+            Some("stream_event") => {
+                let ev = &v["event"];
+                match ev["type"].as_str() {
+                    Some("message_start") if self.emitted_text => out.push(Event::MessageBreak),
+                    Some("content_block_delta") if ev["delta"]["type"] == "text_delta" => {
+                        if let Some(t) = ev["delta"]["text"].as_str() {
+                            self.emitted_text = true;
+                            out.push(Event::Text(t.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Complete assistant messages repeat the streamed text; we only
+            // need them for tool calls, whose full input is known here.
+            Some("assistant") => {
+                if let Some(blocks) = v["message"]["content"].as_array() {
+                    for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                        let name = b["name"].as_str().unwrap_or("tool").to_string();
+                        out.push(Event::ToolUse { detail: tool_detail(&b["input"]), name });
+                    }
+                }
+            }
+            Some("result") => out.push(Event::Done {
+                session_id: v["session_id"].as_str().map(String::from).or_else(|| self.session_id.clone()),
+                cost_usd: v["total_cost_usd"].as_f64(),
+                duration_ms: v["duration_ms"].as_u64(),
+                is_error: v["is_error"].as_bool().unwrap_or(false),
+            }),
+            _ => {}
+        }
+        out
+    }
+}
+
+/// The most informative single field of a tool call's input.
+fn tool_detail(input: &Value) -> String {
+    const KEYS: &[&str] = &["command", "file_path", "path", "pattern", "query", "url", "description", "prompt"];
+    let raw = KEYS.iter().find_map(|k| input.get(*k).and_then(Value::as_str)).unwrap_or("");
+    let line = raw.lines().next().unwrap_or("");
+    let line = line.replace(&*paths::home().to_string_lossy(), "~");
+    if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>()) } else { line }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stream() {
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"abc"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{}},"session_id":"abc"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}},"session_id":"abc"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}},"session_id":"abc"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"},{"type":"tool_use","name":"Bash","input":{"command":"git status\nmore"}}]},"session_id":"abc"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{}},"session_id":"abc"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":900,"total_cost_usd":0.01,"session_id":"abc","result":"Hello"}"#,
+        ];
+        let mut p = StreamParser::default();
+        let events: Vec<Event> = lines.iter().flat_map(|l| p.feed(l)).collect();
+        assert_eq!(
+            events,
+            vec![
+                Event::Text("Hel".into()),
+                Event::Text("lo".into()),
+                Event::ToolUse { name: "Bash".into(), detail: "git status".into() },
+                Event::MessageBreak,
+                Event::Done { session_id: Some("abc".into()), cost_usd: Some(0.01), duration_ms: Some(900), is_error: false },
+            ]
+        );
+    }
+}
