@@ -30,7 +30,7 @@ pub fn now() -> u64 {
 }
 
 /// zoxide's recency multiplier.
-fn recency_factor(age_secs: u64) -> f64 {
+pub fn recency_factor(age_secs: u64) -> f64 {
     const HOUR: u64 = 3600;
     const DAY: u64 = 24 * HOUR;
     const WEEK: u64 = 7 * DAY;

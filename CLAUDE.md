@@ -3,6 +3,7 @@
 Rust workspace: `crates/glint-core` (engine, testable) + `crates/glint-app` (AppKit via objc2 0.6 / objc2-app-kit 0.3). See docs/ARCHITECTURE.md.
 
 - Test: `cargo test --workspace`. Benchmark: `cargo run --release -p glint-core --example bench -- [root] [queries…]`.
+- Ranking changes: add the query that exposed the bug to `crates/glint-core/tests/ranking/general.rank` (format in that folder's README) before fixing it; check on the real machine with `cargo run --release -p glint-core --example rankcheck`. Never commit `*.local.rank` (personal file names).
 - Head-to-head benchmark: `bench/run.sh [folder]` → `bench/RESULTS.md`. It times the Spotlight index, fzf, and Raycast's footprint. Don't edit the numbers in README.md by hand; re-run the benchmark.
 - Demo GIF: `scripts/demo/record.sh` (sandboxed via `GLINT_HOME`, scripted via `GLINT_DEMO`; the panel never takes focus). Never record against the real home folder: the GIF is public.
 - Bundle: `scripts/bundle.sh [--install]`.

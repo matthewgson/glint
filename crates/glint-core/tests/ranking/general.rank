@@ -1,0 +1,392 @@
+# Ranking scenarios for everyday use, run by `cargo test --test ranking`
+# against the synthetic home folder and apps below. Format: README.md here.
+
+# ---------------------------------------------------------------- fixture
++file Documents/Taxes/2025/W-2 Employer.pdf
++file Documents/Taxes/2025/1099-INT Bank.pdf
++file Documents/Resume 2026.pdf
++file Documents/Cover Letter Draft.docx
++file Documents/Quarterly Report Q3 2026.pdf
++file Documents/Kyoto Trip Itinerary 2026.docx
++file Documents/Budget 2026.xlsx
++file Documents/Café Menu.pdf
++file Documents/회의록 2026-11.md
++file Documents/Notes/meeting notes 2026-11-04.md
++file Documents/Notes/todo.md
++file Documents/Thesis/Dissertation-and-Thesis-Template.docx
++file Documents/Thesis/chapter1-introduction.tex
++file Documents/Thesis/references.bib
++file Downloads/invoice-ACME-0423.pdf
++file Downloads/IMG_4021.HEIC
++file Downloads/Screenshot 2026-12-01 at 10.14.22.png
++file Downloads/zoom_installer.pkg
++file Downloads/The Times of Israel.js
++file Downloads/nursery-rhymes.csv
++file Downloads/Bluesky export.json
++file Desktop/passport scan.pdf
++file Pictures/Wallpapers/mountain-sunrise.jpg
++file Music/road trip.m3u
++file Projects/glint/Cargo.toml
++file Projects/glint/Cargo.lock
++file Projects/glint/README.md
++file Projects/glint/src/term.rs
++file Projects/glint/src/calc.rs
++file Projects/glint/src/main.rs
++file Projects/glint/target/debug/glint-build-artifact.d
++file Projects/webapp/package.json
++file Projects/webapp/README.md
++file Projects/webapp/src/App.tsx
++file Projects/webapp/src/components/Button.tsx
++file Projects/webapp/node_modules/left-pad/index.js
++file Projects/research/hyperparameter sweep results.csv
++file Projects/research/train.py
++file Projects/research/notebooks/eda.ipynb
++file .config/secret-token.txt
+
+# name, then how much macOS says you use it (kMDItemUseCount) and when last
++app Safari uses=2000 days=0
++app Google Chrome uses=900 days=1
++app Ghostty uses=7000 days=0
++app Terminal uses=50 days=10
++app TextEdit uses=30 days=60
++app Microsoft Teams uses=200 days=3
++app Microsoft Word uses=200 days=5
++app Microsoft Excel uses=150 days=5
++app Microsoft PowerPoint uses=80 days=20
++app Calculator
++app Calendar uses=40 days=2
++app System Settings uses=100 days=1
++app System Information uses=2 days=200
++app Messages uses=500 days=0
++app Mail uses=300 days=0
++app Maps uses=20 days=30
++app Notes uses=400 days=1
++app Notion uses=100 days=2
++app Photos uses=100 days=7
++app Preview uses=600 days=0
++app Finder uses=3000 days=0
++app Visual Studio Code uses=1500 days=0
++app Xcode uses=20 days=40
++app Slack uses=800 days=0
++app Spotify uses=300 days=1
++app zoom.us uses=50 days=5
++app Activity Monitor uses=30 days=10
++app Disk Utility uses=5 days=90
++app Font Book
++app Bluetooth File Exchange
++app Screenshot uses=10 days=30
++app QuickTime Player uses=15 days=20
++app Music uses=60 days=3
++app TV
++app Tips
++app Stocks
++app Steam uses=40 days=15
++app iPhone Mirroring uses=10 days=4
++app Obsidian uses=300 days=1
++app Claude uses=500 days=0
++app ChatGPT uses=100 days=2
++app 1Password uses=900 days=0
++app Docker uses=100 days=1
++app App Store uses=10 days=30
++app Photo Booth
++app Reminders uses=20 days=3
+
+# ---------------------------------------------------------------- apps by name
+safari => app:Safari
+saf => app:Safari
+SAFARI => app:Safari                      # case-insensitive
+safari  => app:Safari                     # trailing space
+terminal => app:Terminal
+term => app:Terminal
+calc => app:Calculator
+calculator => app:Calculator
+chrome => app:Google Chrome
+google chrome => app:Google Chrome
+chrome google => app:Google Chrome        # word order doesn't matter
+goo => app:Google Chrome
+code => app:Visual Studio Code            # a later word of the name
+vs code => app:Visual Studio Code
+word => app:Microsoft Word
+excel => app:Microsoft Excel
+teams => app:Microsoft Teams
+powerpoint => app:Microsoft PowerPoint
+sys set => app:System Settings
+settings => app:System Settings
+activity => app:Activity Monitor
+act mon => app:Activity Monitor
+disk => app:Disk Utility
+font => app:Font Book
+1pass => app:1Password
+zoom => app:zoom.us
+notes => app:Notes
+notion => app:Notion
+mail => app:Mail
+photos => app:Photos
+preview => app:Preview
+iphone => app:iPhone Mirroring
+obs => app:Obsidian
+slack => app:Slack
+claude => app:Claude
+chat => app:ChatGPT
+docker => app:Docker
+app store => app:App Store
+finder => app:Finder
+music => app:Music                        # the app before the ~/Music folder
+quicktime => app:QuickTime Player
+xcode => app:Xcode
+
+# ---------------------------------------------------------------- one or two letters: your most-used app
+s => app:Safari | app:Slack
+g => app:Ghostty | app:Google Chrome
+c => app:Google Chrome | app:Claude
+f => app:Finder
+m => app:Messages | app:Mail
+sl => app:Slack
+gh => app:Ghostty
+p => app:Preview
+v => app:Visual Studio Code
+
+# ---------------------------------------------------------------- abbreviations people type
+vscode => app:Visual Studio Code
+ppt => app:Microsoft PowerPoint
+msword => app:Microsoft Word
+termnial => app:Terminal                  # typo: swapped letters
+
+# ---------------------------------------------------------------- apps beat same-named files
+term => app:Terminal before file:term.rs
+calc => app:Calculator before file:calc.rs
+zoom => app:zoom.us before file:zoom_installer.pkg
+screenshot => top3 file:Screenshot 2026-12-01 at 10.14.22.png
+notes => app:Notes before folder:Notes
+music => app:Music before folder:Music
+
+# ---------------------------------------------------------------- system settings and commands
+wifi => setting:Wi-Fi
+wi-fi => setting:Wi-Fi
+wi fi => setting:Wi-Fi
+bluetooth => setting:Bluetooth
+blue => top2 setting:Bluetooth
+airpods => setting:Bluetooth              # keyword
+display => setting:Displays
+battery => setting:Battery
+sound => setting:Sound
+volume => setting:Sound
+keyboard => setting:Keyboard
+trackpad => setting:Trackpad
+privacy => setting:Privacy & Security
+notifications => setting:Notifications
+dnd => setting:Focus
+appearance => setting:Appearance
+wallpaper => setting:Wallpaper
+software update => setting:Software Update
+storage => setting:Storage
+login items => setting:Login Items & Extensions
+time machine => setting:Time Machine
+printer => setting:Printers & Scanners
+lock => cmd:Lock Screen
+lo => cmd:Lock Screen
+log => top4 cmd:Log Out
+logo => cmd:Log Out
+# destructive commands never win on a short prefix (↩ would run them)
+lo => not cmd:Log Out
+l => not cmd:Log Out
+r => not cmd:Restart
+re => not cmd:Restart
+s => not cmd:Shut Down
+sh => not cmd:Shut Down
+shu => cmd:Shut Down                       # the only match: clearly meant
+e => not cmd:Empty Trash
+em => not cmd:Empty Trash
+emp => not cmd:Empty Trash
+q => not cmd:Quit Glint
+qu => not cmd:Quit Glint
+lock screen => cmd:Lock Screen | setting:Lock Screen
+sleep => cmd:Sleep
+restart => cmd:Restart
+reboot => cmd:Restart
+shut => cmd:Shut Down
+shutdown => cmd:Shut Down
+log out => cmd:Log Out
+logout => cmd:Log Out
+empty trash => cmd:Empty Trash
+trash => cmd:Empty Trash
+dark => cmd:Toggle Dark Mode
+dark mode => cmd:Toggle Dark Mode
+show desktop => cmd:Show Desktop
+quit glint => cmd:Quit Glint
+
+# ---------------------------------------------------------------- calculator
+2+2 => calc:*
+2^16+1 => calc:*
+(3+4)*5 => calc:*
+2026 => no calc                           # a bare number is a search, not a sum
+term => no calc
+
+# ---------------------------------------------------------------- files by name
+itinerary => file:Kyoto Trip Itinerary 2026.docx
+kyoto => file:Kyoto Trip Itinerary 2026.docx
+kyoto trip => file:Kyoto Trip Itinerary 2026.docx
+quarterly => file:Quarterly Report Q3 2026.pdf
+quarterly report => file:Quarterly Report Q3 2026.pdf
+q3 report => file:Quarterly Report Q3 2026.pdf
+report q3 => file:Quarterly Report Q3 2026.pdf
+invoice => file:invoice-ACME-0423.pdf
+acme invoice => file:invoice-ACME-0423.pdf
+budget => file:Budget 2026.xlsx
+budget 2026.xlsx => file:Budget 2026.xlsx
+resume => file:Resume 2026.pdf
+cover letter => file:Cover Letter Draft.docx
+w2 => file:W-2 Employer.pdf
+w-2 => file:W-2 Employer.pdf
+1099 => file:1099-INT Bank.pdf
+todo => file:todo.md
+meeting notes => file:meeting notes 2026-11-04.md
+passport => file:passport scan.pdf
+sunrise => file:mountain-sunrise.jpg
+img 4021 => file:IMG_4021.HEIC
+heic => top3 file:IMG_4021.HEIC           # by extension
+bib => file:references.bib
+chapter1 => file:chapter1-introduction.tex
+train => file:train.py
+eda => file:eda.ipynb
+button => file:Button.tsx
+app tsx => file:App.tsx
+term.rs => file:term.rs
+calc.rs => file:calc.rs
+main.rs => file:main.rs
+cargo toml => file:Cargo.toml
+cargo => file:Cargo.toml | file:Cargo.lock
+package json => file:package.json
+README => file:README.md                  # upper case
+readme => file:README.md
+glint readme => file:README.md@glint      # folder + file name
+webapp readme => file:README.md@webapp
+readme webapp => file:README.md@webapp
+taxes w2 => file:W-2 Employer.pdf
+cafe => file:Café Menu.pdf                # accents
+회의록 => file:회의록 2026-11.md             # non-Latin names
+회의 => file:회의록 2026-11.md
+
+# ---------------------------------------------------------------- fuzzy, acronyms and typos
+qrep => file:Quarterly Report Q3 2026.pdf
+hpsweep => file:hyperparameter sweep results.csv
+sweep results => file:hyperparameter sweep results.csv
+kti => top3 file:Kyoto Trip Itinerary 2026.docx
+thesis => folder:Thesis | file:Dissertation-and-Thesis-Template.docx
+thesis => file:Dissertation-and-Thesis-Template.docx before file:The Times of Israel.js
+thesis template => file:Dissertation-and-Thesis-Template.docx
+itinerery => file:Kyoto Trip Itinerary 2026.docx     # typo: wrong letter
+itinerery => no setting
+kyoto itinerery => file:Kyoto Trip Itinerary 2026.docx
+calender => app:Calendar
+spotifyy => app:Spotify
+blutooth => top2 setting:Bluetooth
+quartely report => file:Quarterly Report Q3 2026.pdf
+xyzzyq => no setting
+
+# ---------------------------------------------------------------- folders
+documents => folder:Documents
+docs => folder:Documents
+downloads => folder:Downloads
+desktop => folder:Desktop | cmd:Show Desktop | setting:Desktop & Dock
+projects => folder:Projects
+proj => folder:Projects
+taxes => folder:Taxes
+taxes 2025 => top3 folder:2025@taxes
+glint src => folder:src@glint
+research => folder:research
+wallpapers => folder:Wallpapers
+
+# ---------------------------------------------------------------- noise stays out
+left-pad => no file                       # node_modules is skipped
+glint-build-artifact => no file           # build output is skipped
+secret-token => no file                   # hidden folders are skipped
+xyzzyq => no file
+xyzzyq => no app
+cargo => no setting
+blue => setting:Bluetooth before file:Bluesky export.json
+
+# ---------------------------------------------------------------- harder everyday cases
+cal => app:Calendar                       # used daily, beats unused Calculator
+calendar => app:Calendar
+photo => app:Photos before app:Photo Booth
+mess => app:Messages
+app => app:App Store before file:App.tsx
+rem => app:Reminders
+Cargo => file:Cargo.toml | file:Cargo.lock
+invoice-acme => file:invoice-ACME-0423.pdf
+IMG_4021 => file:IMG_4021.HEIC
+2026 budget => file:Budget 2026.xlsx
+kyoto trip itinerary 2026 docx => file:Kyoto Trip Itinerary 2026.docx
+2026-11 => top3 file:회의록 2026-11.md | file:meeting notes 2026-11-04.md
+~/Downloads => folder:Downloads
+documents/taxes => folder:Taxes
+downloads/ => folder:Downloads              # trailing / = folders only
+thesis/ => folder:Thesis
+notes/ => folder:Notes
+readme/ => no file
+term/ => no app
+.docx => top5 file:Cover Letter Draft.docx
+3.5*2 => calc:*
+100/7 => calc:*
+1 => no calc
+
+# ---------------------------------------------------------------- learning: your picks win
+@forget
+@pick t => app:Terminal
+t => app:Terminal
+te => app:Terminal
+ter => app:Terminal
+s => app:Safari | app:Slack               # other queries untouched
+safari => app:Safari
+@pick term => app:Terminal
+termi => app:Terminal                     # extends a learned query
+
+# picks beat raw usage
+@forget
+@pick c => app:Calendar x3
+c => app:Calendar
+ca => app:Calendar
+
+# recent beats old (zoxide recency), frequent beats rare
+@forget
+@pick ma => app:Mail x2 ago 120d
+@pick ma => app:Maps
+ma => app:Maps
+@forget
+@pick n => app:Notes x5 ago 2d
+@pick n => app:Notion ago 2d
+n => app:Notes
+
+# commands and settings are learned too
+@forget
+@pick l => cmd:Lock Screen
+l => cmd:Lock Screen
+@pick d => setting:Displays x2
+d => setting:Displays
+
+# files and folders
+@forget
+@pick rep => file:Quarterly Report Q3 2026.pdf
+rep => file:Quarterly Report Q3 2026.pdf
+re => best file:Quarterly Report Q3 2026.pdf  # first file; apps named re… stay above
+@pick pro => folder:Projects@projects
+pro => folder:Projects
+
+# changing your mind: newer, repeated picks take over
+@forget
+@pick t => app:Terminal ago 20d
+@pick t => app:TextEdit x2
+t => app:TextEdit
+
+# among same-named files, the one you open wins
+@forget
+@visit Projects/webapp/README.md x5
+readme => file:README.md@webapp
+
+# frecency: folders you keep opening rise
+@forget
+@visit Projects/research x10
+res => folder:research
+@visit Documents/Resume 2026.pdf x10
+resume => file:Resume 2026.pdf

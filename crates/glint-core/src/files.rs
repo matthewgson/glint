@@ -48,7 +48,15 @@ const BATCH: usize = 512;
 /// While indexing, wake the UI at most this often (ms).
 const NOTIFY_EVERY_MS: u64 = 30;
 
+/// A typo-tolerant match ([`FileIndex::typo_search`]).
+pub struct TypoHit {
+    pub score: u32,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
 /// One matched path from the index.
+#[derive(Clone, Debug)]
 pub struct FileHit {
     /// Relative to its root: what was matched.
     pub rel: String,
@@ -328,6 +336,41 @@ impl FileIndex {
             // indexing ran.
             seen.insert(path.clone()).then_some(FileHit { rel, path, is_dir: meta.is_dir })
         }));
+    }
+
+    /// Typo-tolerant match on file names (see [`crate::typo`]); a fallback
+    /// for when [`set_query`](Self::set_query) finds nothing. Best first.
+    pub fn typo_search(&self, words: &[Vec<u8>], n: usize) -> Vec<TypoHit> {
+        let store = self.shared.store.read().unwrap();
+        let store = &*store;
+        let mut best: Vec<(u32, u32)> = store
+            .items
+            .par_chunks(CHUNK)
+            .enumerate()
+            .map(|(chunk_ix, chunk)| {
+                let mut local = Vec::new();
+                for (i, meta) in chunk.iter().enumerate() {
+                    let text = store.text(meta);
+                    let name = text.rsplit('/').next().unwrap_or(text);
+                    if let Some(s) = crate::typo::score(words, name) {
+                        local.push((s, (chunk_ix * CHUNK + i) as u32));
+                    }
+                }
+                local
+            })
+            .reduce(Vec::new, |mut a, mut b| {
+                a.append(&mut b);
+                a
+            });
+        best.sort_unstable_by(|a, b| order(a, b, store));
+        best.truncate(n);
+        best.into_iter()
+            .filter_map(|(score, ix)| {
+                let meta = store.items[ix as usize];
+                let path = self.roots.get(meta.root as usize)?.join(store.text(&meta));
+                Some(TypoHit { score, path, is_dir: meta.is_dir })
+            })
+            .collect()
     }
 
     /// Compatibility shim: matching is synchronous, so there is never

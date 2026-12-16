@@ -7,7 +7,8 @@ crates/
     files.rs      parallel walker (ignore) → byte arena → rayon scan + nucleo-matcher scoring
     watch.rs      FSEvents (raw CoreServices FFI): live file and app-folder updates
     apps.rs       .app discovery
-    frecency.rs   zoxide-compatible ranking + import
+    frecency.rs   zoxide-compatible path frecency + import
+    learn.rs      query → picked item, zoxide-style scores (learned.tsv)
     calc.rs       recursive-descent calculator
     claude.rs     `claude -p --output-format stream-json` bridge
     theme.rs      Ghostty config/theme parser
@@ -41,7 +42,27 @@ crates/
 - **All cores.** The arena is scanned in 2k-path chunks with rayon, each keeping
   its own top 200; ~100k paths take 1–4 ms, so search is simply synchronous.
 - **Cheap ranking.** Only the top 200 raw file matches are re-ranked
-  (compactness, file-name vs. folder match, exact-name bonus, depth, frecency).
+  (compactness, intact vs. pieced-together match, file-name vs. folder match,
+  exact-name bonus, depth, frecency, learned picks).
+
+## Ranking signals
+
+| signal | source | weight |
+|---|---|---|
+| fuzzy score | nucleo-matcher (fzf's algorithm) | base |
+| name starts with the query (also punctuation-blind: `wifi` → Wi-Fi) | apps, commands, panes | +120 + 25…80 |
+| learned pick for this query or one you're typing towards | `learned.tsv` | up to +300 |
+| app usage (`kMDItemUseCount`, faded by last use) | Spotlight metadata via `mdls` | up to +90, ÷6 for weak matches |
+| path frecency | Glint opens + zoxide import | up to +120 |
+| intact match / extra runs | matched positions | +60 / −14 per run |
+| depth, name length beyond the query | path | small penalties |
+| destructive command on a < 4-letter query | Log Out, Restart, Shut Down, Empty Trash, Quit Glint | −150 |
+| typo fallback (only if nothing matched) | `typo.rs`: one edit (two from 8 letters), swaps count as one | replaces fuzzy |
+
+Ranking is pinned by scenario files (`crates/glint-core/tests/ranking/`): a
+synthetic home folder checked on every `cargo test`, plus `examples/rankcheck.rs`
+to run the same format against the real machine.
+
 - **Live, not rescanned.** FSEvents appends created/renamed paths to the arena
   within ~15 ms; deleted paths are skipped (one `lstat`) when shown. App folders
   are watched too, so a new install appears without a reload.

@@ -21,6 +21,14 @@ pub enum CommandId {
     QuitGlint,
 }
 
+impl CommandId {
+    /// Hard to undo, or ends your session: never the top hit for a couple
+    /// of letters typed on the way to something else.
+    pub fn is_destructive(self) -> bool {
+        matches!(self, Self::Restart | Self::ShutDown | Self::LogOut | Self::EmptyTrash | Self::QuitGlint)
+    }
+}
+
 pub struct Command {
     pub id: CommandId,
     pub title: &'static str,

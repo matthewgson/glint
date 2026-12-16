@@ -68,4 +68,16 @@ impl Item {
             _ => None,
         }
     }
+
+    /// Stable identity for learning which item was picked for a query.
+    /// `None` for results that only make sense for one query (calculator,
+    /// "Ask Claude").
+    pub fn key(&self) -> Option<String> {
+        match &self.action {
+            Action::Open(p) => Some(p.to_string_lossy().into_owned()),
+            Action::OpenUrl(u) => Some(format!("url:{u}")),
+            Action::Command(id) => Some(format!("cmd:{id:?}")),
+            Action::Copy(_) | Action::AskClaude(_) => None,
+        }
+    }
 }

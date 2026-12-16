@@ -24,6 +24,9 @@ fn main() {
     while engine.is_indexing() {
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Let background loads (macOS app usage, zoxide) land before timing.
+    std::thread::sleep(Duration::from_millis(400));
+    engine.search("warm-up");
     let files = engine.indexed_files();
     let ms = engine.last_index_ms().max(1);
     println!("indexed {files} paths in {ms} ms ({:.0} paths/s)", files as f64 * 1000.0 / ms as f64);

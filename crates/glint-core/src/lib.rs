@@ -14,9 +14,12 @@ pub mod files;
 pub mod frecency;
 pub mod hotkey;
 pub mod item;
+pub mod learn;
+pub mod rankspec;
 pub mod paths;
 pub mod search;
 pub mod theme;
+pub mod typo;
 pub mod watch;
 
 pub use config::Config;

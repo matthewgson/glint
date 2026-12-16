@@ -784,6 +784,9 @@ impl Controller {
     fn activate(&self, item: &Item, mods: Mods) {
         use crate::actions as a;
         let terminal = self.engine.borrow().config.claude.terminal.clone();
+        // Learn the pick (apps, files, folders, commands, settings) before
+        // acting: some actions below quit or reload.
+        self.engine.borrow_mut().record_open(item);
         match &item.action {
             Action::AskClaude(q) => {
                 let cwd = paths::expand(&self.engine.borrow().config.claude.cwd);
@@ -812,7 +815,6 @@ impl Controller {
                 } else {
                     a::open(path);
                 }
-                self.engine.borrow_mut().record_open(item);
             }
         }
         self.hide();

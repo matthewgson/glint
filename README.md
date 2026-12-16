@@ -17,6 +17,10 @@ Find apps, files, folders, settings and commands as you type — and ask
 - **Claude Code built in.** Press <kbd>⇥</kbd> to ask; answers stream into
   the panel; follow-ups continue the same session; <kbd>⌘↩</kbd> continues it
   in your terminal.
+- **Learns what you pick.** Choose Terminal after typing `t` once and it's
+  the top hit for `t` from then on — zoxide-style frecency for every app,
+  file, folder, command and setting, seeded from macOS's own app usage and
+  your zoxide database.
 - **New instance of any app.** <kbd>⌥↩</kbd> launches a fresh instance even if
   the app is already running (Spotlight can't; Raycast needs an extension).
 
@@ -45,6 +49,37 @@ Real Dropbox folder, ~99k paths, Apple M2 Max — full tables and method in
 | System Settings | Wi-Fi, Bluetooth, Displays, Privacy & Security, … |
 | Commands | Lock Screen, Sleep, Empty Trash, Toggle Dark Mode, Restart, … |
 | Claude Code | Any query → "Ask Claude" |
+
+## How ranking learns
+
+Three signals, all scored the way zoxide scores directories (frequency ×
+recency, aged so old habits fade):
+
+1. **Your picks, per query.** Every time you open something, Glint remembers
+   which query led there. The same item then wins for that query and for its
+   prefixes (`t`, `te`, `ter` → Terminal) — whether it's an app, file, folder,
+   command or settings pane.
+2. **How much you use each app**, from the metadata macOS keeps for Spotlight
+   (`kMDItemUseCount`, `kMDItemLastUsedDate`), so `s` means Safari and `g`
+   means Ghostty on day one — but usage never promotes a poor match.
+3. **zoxide, both ways.** Folders you `cd` into rank higher (Glint re-reads
+   zoxide's database every 10 minutes), and folders you open from Glint are
+   added to zoxide, so `z` in your shell learns too.
+
+On top of that, names beat paths: an app, command or pane whose name (or
+each of whose words: `sys set`, `act mon`) starts with the query outranks
+files, intact matches beat letters gathered across words, and fzf-style
+acronyms work (`qrep` → *Q*uarterly *Rep*ort.pdf). When nothing matches,
+Glint tolerates a typo (`termnial` → Terminal, `calender` → Calendar). A
+trailing `/` shows folders only (`downloads/`), and destructive commands
+(Log Out, Restart, Shut Down, Empty Trash) never come first on a short
+prefix, so `lo` ↩ locks the screen rather than logging you out.
+
+Over 200 ranking scenarios for everyday use are checked on every
+`cargo test`; you can write your own and check them against your real Mac
+(see [`crates/glint-core/tests/ranking`](crates/glint-core/tests/ranking/README.md)).
+History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
+`frecency.tsv`); delete them to start fresh.
 
 ## Keys
 

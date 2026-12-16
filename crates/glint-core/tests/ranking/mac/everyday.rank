@@ -1,0 +1,67 @@
+# Scenarios for any Mac, checked against the real system by
+#   cargo run --release -p glint-core --example rankcheck
+# Only apps that ship with macOS, built-in commands and System Settings panes,
+# so they hold on every machine. Put queries about your own files in a
+# *.local.rank file (git-ignored) and pass it to rankcheck too.
+
+# apps by name
+safari => app:Safari
+saf => app:Safari
+terminal => app:Terminal
+term => app:Terminal
+calc => app:Calculator
+calculator => app:Calculator
+calendar => app:Calendar
+sys set => app:System Settings
+system settings => app:System Settings
+activity => app:Activity Monitor
+act mon => app:Activity Monitor
+disk util => app:Disk Utility
+font book => app:Font Book
+textedit => app:TextEdit
+preview => app:Preview
+notes => app:Notes
+mail => app:Mail
+messages => app:Messages
+photos => app:Photos
+app store => app:App Store
+reminders => app:Reminders
+facetime => app:FaceTime
+quicktime => app:QuickTime Player
+screenshot => app:Screenshot
+termnial => app:Terminal                  # typo
+calender => app:Calendar                  # typo
+
+# settings and commands
+wifi => setting:Wi-Fi
+bluetooth => setting:Bluetooth
+display => setting:Displays
+battery => setting:Battery
+sound => setting:Sound
+dnd => setting:Focus
+privacy => setting:Privacy & Security
+wallpaper => setting:Wallpaper
+lock => cmd:Lock Screen
+lo => cmd:Lock Screen
+lo => not cmd:Log Out
+re => not cmd:Restart
+sh => not cmd:Shut Down
+dark => cmd:Toggle Dark Mode
+empty trash => cmd:Empty Trash
+
+# calculator
+2+2 => calc:*
+2^16+1 => calc:*
+2026 => no calc
+
+# folders every home has
+downloads => folder:Downloads
+documents => folder:Documents
+desktop/ => folder:Desktop
+
+# learning
+@pick t => app:Terminal
+t => app:Terminal
+te => app:Terminal
+@pick d => setting:Displays x2
+d => setting:Displays

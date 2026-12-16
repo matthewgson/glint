@@ -21,6 +21,7 @@ use crate::config::Config;
 use crate::files::FileIndex;
 use crate::frecency::Frecency;
 use crate::item::{Action, Item, Kind};
+use crate::learn::Learned;
 use crate::paths;
 use crate::watch::Watcher;
 
@@ -62,6 +63,15 @@ pub struct Engine {
     buf: Vec<char>,
     indices: Vec<u32>,
     pending_zoxide: Option<Receiver<String>>,
+    zoxide_imported: Option<std::time::Instant>,
+    /// What you picked for which query, and the boosts for the current one.
+    learned: Learned,
+    boosts: std::collections::HashMap<String, u32>,
+    /// The query ended in `/`: show folders only (like `fd -t d`).
+    folders_only: bool,
+    /// macOS's own app usage (use count, last used), loaded in the background.
+    app_usage: std::collections::HashMap<PathBuf, (u32, u64)>,
+    pending_usage: Option<Receiver<std::collections::HashMap<PathBuf, (u32, u64)>>>,
     /// Non-file sections of the current query, kept so async file updates
     /// only recompute the file section.
     query: String,
@@ -84,6 +94,12 @@ impl Engine {
             buf: Vec::new(),
             indices: Vec::new(),
             pending_zoxide: None,
+            zoxide_imported: None,
+            learned: Learned::load(paths::data_dir().join("learned.tsv")),
+            boosts: Default::default(),
+            folders_only: false,
+            app_usage: Default::default(),
+            pending_usage: None,
             query: String::new(),
             sync_sections: Vec::new(),
             apps_dirty: Arc::new(AtomicBool::new(false)),
@@ -103,19 +119,36 @@ impl Engine {
             self._apps_watcher = Watcher::new(dirs, vec![], false, 0.5, move |_| dirty.store(true, Ordering::Relaxed));
         }
         self.files.rebuild(&self.config.files, self.config.file_roots());
+        self.load_app_usage();
         if self.config.files.import_zoxide {
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                let out = std::process::Command::new("zoxide")
-                    .args(["query", "--list", "--score"])
-                    .env("PATH", crate::claude::login_path())
-                    .output();
-                if let Ok(out) = out {
-                    let _ = tx.send(String::from_utf8_lossy(&out.stdout).into_owned());
-                }
-            });
-            self.pending_zoxide = Some(rx);
+            self.import_zoxide();
         }
+    }
+
+    fn load_app_usage(&mut self) {
+        let (tx, rx) = channel();
+        let paths: Vec<PathBuf> = self.apps.iter().map(|a| a.path.clone()).collect();
+        std::thread::spawn(move || {
+            let _ = tx.send(apps::usage(&paths));
+        });
+        self.pending_usage = Some(rx);
+    }
+
+    /// (Re-)import zoxide's database in the background; it is merged on the
+    /// next search. Re-run every few minutes so `cd`s in your shell count.
+    fn import_zoxide(&mut self) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("zoxide")
+                .args(["query", "--list", "--score"])
+                .env("PATH", crate::claude::login_path())
+                .output();
+            if let Ok(out) = out {
+                let _ = tx.send(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        });
+        self.pending_zoxide = Some(rx);
+        self.zoxide_imported = Some(std::time::Instant::now());
     }
 
     pub fn indexed_files(&self) -> u64 {
@@ -135,18 +168,80 @@ impl Engine {
     }
 
     /// Remember that the user opened `item`, to rank it higher next time.
+    ///
+    /// Three signals, all zoxide-style (frequency × recency, aged): the
+    /// query → item choice, the path's frecency, and, for folders, zoxide's
+    /// own database (`zoxide add`), so `z` in your shell learns from Glint too.
     pub fn record_open(&mut self, item: &Item) {
+        if let Some(key) = item.key() {
+            self.learned.record(&self.query, &key);
+            let _ = self.learned.save();
+        }
         if let Action::Open(p) = &item.action {
-            self.frecency.bump(p, item.kind == Kind::Folder);
+            let is_dir = item.kind == Kind::Folder;
+            self.frecency.bump(p, is_dir);
             let _ = self.frecency.save();
+            if is_dir && self.config.files.import_zoxide {
+                let (p, path) = (p.clone(), crate::claude::login_path());
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new("zoxide").arg("add").arg(p).env("PATH", path).output();
+                });
+            }
+        }
+    }
+
+    // ---- Tooling hooks (ranking tests, `examples/rankcheck.rs`) ----
+
+    /// Replace the application list and its usage data with a fixed set.
+    pub fn set_apps(&mut self, apps: Vec<App>, usage: std::collections::HashMap<PathBuf, (u32, u64)>) {
+        self.apps = apps;
+        self.app_usage = usage;
+        self.pending_usage = None;
+    }
+
+    /// Keep learned picks and frecency in memory only: nothing is read from
+    /// or written to disk from now on.
+    pub fn ephemeral_history(&mut self) {
+        self.learned = Learned::default();
+        self.frecency = Frecency::default();
+    }
+
+    /// Record that `item` was picked for `query`, `times` times, the last
+    /// time `age_secs` ago.
+    pub fn learn_pick(&mut self, query: &str, item: &Item, times: u32, age_secs: u64) {
+        if let Some(key) = item.key() {
+            let ts = crate::frecency::now().saturating_sub(age_secs);
+            for _ in 0..times {
+                self.learned.record_at(query, &key, ts);
+            }
+        }
+    }
+
+    /// As if `path` had been opened `times` times (Glint's own frecency).
+    pub fn visit(&mut self, path: &Path, is_dir: bool, times: u32) {
+        for _ in 0..times {
+            self.frecency.bump(path, is_dir);
         }
     }
 
     pub fn save(&mut self) {
         let _ = self.frecency.save();
+        let _ = self.learned.save();
     }
 
     fn poll_zoxide(&mut self) {
+        if let Some(rx) = &self.pending_usage {
+            if let Ok(usage) = rx.try_recv() {
+                self.app_usage = usage;
+                self.pending_usage = None;
+            }
+        }
+        if self.config.files.import_zoxide
+            && self.pending_zoxide.is_none()
+            && self.zoxide_imported.is_some_and(|t| t.elapsed().as_secs() > 600)
+        {
+            self.import_zoxide();
+        }
         if let Some(rx) = &self.pending_zoxide {
             if let Ok(listing) = rx.try_recv() {
                 self.frecency.import_zoxide(&listing);
@@ -159,8 +254,11 @@ impl Engine {
         self.poll_zoxide();
         if self.apps_dirty.swap(false, Ordering::Relaxed) {
             self.apps = apps::scan();
+            self.load_app_usage();
         }
         let q = query.trim();
+        self.folders_only = q.len() > 1 && q.ends_with('/');
+        let q = if self.folders_only { q.trim_end_matches('/') } else { q };
         self.query = q.to_string();
         self.sync_sections.clear();
         if q.is_empty() {
@@ -170,6 +268,7 @@ impl Engine {
 
         let pattern = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
         let q_lower = q.to_lowercase();
+        self.boosts = self.learned.boosts(q);
 
         if let Some(v) = calc::evaluate(q) {
             self.sync_sections.push(Section {
@@ -187,8 +286,11 @@ impl Engine {
             });
         }
 
-        let apps = self.match_apps(&pattern, &q_lower);
-        let commands = self.match_commands(&pattern, &q_lower);
+        let (apps, commands) = if self.folders_only {
+            (Vec::new(), Vec::new())
+        } else {
+            (self.match_apps(&pattern, &q_lower), self.match_commands(&pattern, &q_lower))
+        };
         let folders = self.match_folders(&pattern);
         for (title, items) in [
             (Kind::Application.section_title(), apps),
@@ -265,7 +367,31 @@ impl Engine {
                 continue;
             };
             let frec = self.frecency.score(&app.path);
-            hits.push((s + name_bonus(&app.name, q_lower) + 30 + frecency_bonus(frec), app));
+            // An app whose name (or a word of it) starts with the query is
+            // almost always what a launcher user wants: it outranks files
+            // like `term.rs` for "term".
+            let bonus = name_bonus(&app.name, q_lower);
+            let launcher_bonus = if bonus > 0 { 120 } else { 0 };
+            // Usage ranks among apps that really match ("c" → Chrome over
+            // Calendar), but must not lift a scattered match ("lo" is not
+            // Google Chrome, however much you use it).
+            let usage = self.app_usage.get(&app.path).map_or(0, |&(n, last)| usage_bonus(n, last));
+            let usage = if bonus > 0 { usage } else { usage / 6 };
+            let learned = self.boosts.get(app.path.to_string_lossy().as_ref()).copied().unwrap_or(0);
+            let score = s + bonus + launcher_bonus + 30 + frecency_bonus(frec) + usage + learned;
+            hits.push((score.saturating_sub(extra_len(&app.name, q_lower)), app));
+        }
+        // Nothing matched: maybe a typo ("termnial", "calender").
+        if hits.is_empty()
+            && let Some(words) = crate::typo::query_words(q_lower)
+        {
+            for app in &self.apps {
+                if let Some(s) = crate::typo::score(&words, &app.name) {
+                    let usage = self.app_usage.get(&app.path).map_or(0, |&(n, last)| usage_bonus(n, last));
+                    let learned = self.boosts.get(app.path.to_string_lossy().as_ref()).copied().unwrap_or(0);
+                    hits.push((s + 120 + usage + learned, app));
+                }
+            }
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
         hits.into_iter()
@@ -286,16 +412,24 @@ impl Engine {
     fn match_commands(&mut self, pattern: &Pattern, q_lower: &str) -> Vec<Item> {
         let mut hits: Vec<Item> = Vec::new();
         let score_of = |title: &str, keywords: &str, buf: &mut Vec<char>, m: &mut Matcher| -> Option<u32> {
-            let t = pattern.score(Utf32Str::new(title, buf), m).map(|s| s + name_bonus(title, q_lower));
+            // Like apps: a command or pane whose name starts with the query
+            // ("lo" → Lock Screen) outranks files.
+            let t = pattern.score(Utf32Str::new(title, buf), m).map(|s| {
+                let nb = name_bonus(title, q_lower);
+                (s + nb + if nb > 0 { 120 } else { 0 }).saturating_sub(extra_len(title, q_lower))
+            });
             // Keywords only count as whole-word prefixes, to avoid fuzzy noise.
             let k = keywords
                 .split(' ')
                 .any(|w| w.starts_with(q_lower) && q_lower.len() >= 2)
-                .then_some(16 * q_lower.len() as u32);
+                .then_some(16 * q_lower.len() as u32 + 120); // curated synonyms count as names
             t.max(k)
         };
         for c in COMMANDS {
             if let Some(s) = score_of(c.title, c.keywords, &mut self.buf, &mut self.name_matcher) {
+                // `lo` + ↩ must not log you out: destructive commands need
+                // most of their name (or a keyword like `reboot`) typed.
+                let s = if c.id.is_destructive() && q_lower.chars().count() < 4 { s.saturating_sub(150) } else { s };
                 hits.push(Item {
                     kind: Kind::Command,
                     title: c.title.into(),
@@ -322,6 +456,41 @@ impl Engine {
                 });
             }
         }
+        if hits.is_empty()
+            && let Some(words) = crate::typo::query_words(q_lower)
+        {
+            for c in COMMANDS {
+                if let Some(s) = crate::typo::score(&words, c.title) {
+                    hits.push(Item {
+                        kind: Kind::Command,
+                        title: c.title.into(),
+                        subtitle: c.subtitle.into(),
+                        action: Action::Command(c.id),
+                        icon_path: None,
+                        symbol: Some(c.symbol),
+                        score: s + 120,
+                        highlights: Vec::new(),
+                    });
+                }
+            }
+            for p in SETTINGS {
+                if let Some(s) = crate::typo::score(&words, p.title) {
+                    hits.push(Item {
+                        kind: Kind::Setting,
+                        title: p.title.into(),
+                        subtitle: "System Settings".into(),
+                        action: Action::OpenUrl(p.url()),
+                        icon_path: None,
+                        symbol: Some(p.symbol),
+                        score: s + 120,
+                        highlights: Vec::new(),
+                    });
+                }
+            }
+        }
+        for h in &mut hits {
+            h.score += h.key().and_then(|k| self.boosts.get(&k).copied()).unwrap_or(0);
+        }
         hits.sort_by(|a, b| b.score.cmp(&a.score));
         hits.truncate(MAX_COMMANDS);
         hits
@@ -334,7 +503,8 @@ impl Engine {
             let Some(s) = path_score(pattern, &display, &mut self.path_matcher, &mut self.buf, &mut self.indices) else {
                 continue;
             };
-            hits.push((s + frecency_bonus(frec) + 10, path.to_path_buf()));
+            let learned = self.boosts.get(path.to_string_lossy().as_ref()).copied().unwrap_or(0);
+            hits.push((s + frecency_bonus(frec) + 10 + learned, path.to_path_buf()));
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0));
         hits.into_iter().take(MAX_FOLDERS).map(|(score, p)| folder_item(p, score)).collect()
@@ -358,8 +528,39 @@ impl Engine {
             }
             // Shallower paths are usually what people mean.
             let depth_penalty = (hit.rel.matches('/').count() as u32).min(12);
-            let score = (s + frecency_bonus(self.frecency.score(&path))).saturating_sub(depth_penalty);
+            let learned = self.boosts.get(path.to_string_lossy().as_ref()).copied().unwrap_or(0);
+            let score = (s + frecency_bonus(self.frecency.score(&path)) + learned).saturating_sub(depth_penalty);
             hits.push((score, path, hit.is_dir));
+        }
+        // Nothing matched: maybe a typo ("itinerery"). Scans file names only.
+        if hits.is_empty()
+            && let Some(words) = crate::typo::query_words(&self.query)
+        {
+            for hit in self.files.typo_search(&words, FILE_RERANK_POOL) {
+                if !shown.contains(&hit.path) {
+                    let bonus = frecency_bonus(self.frecency.score(&hit.path));
+                    hits.push((hit.score + bonus, hit.path, hit.is_dir));
+                }
+            }
+        }
+        // Something you picked for this query before should show up even if
+        // it didn't make the raw candidate pool (e.g. a weak fuzzy match).
+        for (key, &learned) in &self.boosts {
+            let path = PathBuf::from(key);
+            if !key.starts_with('/')
+                || path.extension().is_some_and(|e| e == "app")
+                || shown.contains(&path)
+                || hits.iter().any(|h| h.1 == path)
+            {
+                continue;
+            }
+            let Ok(meta) = path.metadata() else { continue };
+            let display = paths::tilde(&path);
+            let s = path_score(&pattern, &display, &mut self.path_matcher, &mut self.buf, &mut self.indices).unwrap_or(0);
+            hits.push((s + learned + frecency_bonus(self.frecency.score(&path)), path, meta.is_dir()));
+        }
+        if self.folders_only {
+            hits.retain(|h| h.2);
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0));
         hits.into_iter()
@@ -412,6 +613,7 @@ fn path_score(pattern: &Pattern, display: &str, matcher: &mut Matcher, buf: &mut
     let mut total = 0u32;
     let mut all_in_base = true;
     let mut base_prefix = false;
+    let mut shape = 0i32;
     for atom in &pattern.atoms {
         if atom.negative {
             atom.score(hay, matcher)?;
@@ -421,17 +623,35 @@ fn path_score(pattern: &Pattern, display: &str, matcher: &mut Matcher, buf: &mut
         total += atom.indices(hay, matcher, indices)? as u32;
         let (Some(&first), Some(&last)) = (indices.iter().min(), indices.iter().max()) else { continue };
         let len = atom.needle_text().len() as u32;
-        // Letters scattered across folders (`c…a…r…g…o` in five directory
-        // names) are noise. A match is kept if it is compact, or if it lies
-        // within the file name (acronyms: "qrep" → Quarterly REPort.pdf).
+        // Scattered letters are noise (`c…a…r…g…o` across five folders, or
+        // `itinerery` strewn through a long file name). A match is kept if
+        // it is compact, or if it is an acronym-like match inside the file
+        // name: at most three runs, each starting a word ("qrep" →
+        // Quarterly REPort.pdf).
         if atom.kind == AtomKind::Fuzzy
             && last - first + 1 > crate::files::max_span(len as usize) as u32
-            && first < base_start
+            && (first < base_start || !acronym_like(display, indices))
         {
             return None;
         }
+        // Reaching into folder names, a match may come in at most three
+        // pieces ("srcmain" → src/main.rs is two); `itinerery` assembled
+        // from classIficaTIoN_datasEts/nuRsERY is seven.
+        if atom.kind == AtomKind::Fuzzy && first < base_start {
+            indices.sort_unstable();
+            if 1 + indices.windows(2).filter(|w| w[1] != w[0] + 1).count() > 3 {
+                return None;
+            }
+        }
         all_in_base &= first >= base_start;
         base_prefix |= first == base_start;
+        // Intact beats pieced together: "Thesis-Template" over "The Times
+        // of Israel" for `thesis`. Each extra run of matched letters costs.
+        if atom.kind == AtomKind::Fuzzy && len > 1 {
+            indices.sort_unstable();
+            let runs = 1 + indices.windows(2).filter(|w| w[1] != w[0] + 1).count() as i32;
+            shape += if runs == 1 { 60 } else { -14 * (runs - 1).min(5) };
+        }
     }
     // The shorter the file name beyond the query, the better ("Research" beats
     // "Research Square.js"); an exact name match gets a clear win.
@@ -440,28 +660,118 @@ fn path_score(pattern: &Pattern, display: &str, matcher: &mut Matcher, buf: &mut
     let stem = base.rsplit_once('.').map_or(base.as_str(), |(s, _)| s);
     let exact = if base == needle || stem == needle { 50 } else { 0 };
     let extra_len = (base.chars().count() as u32).saturating_sub(needle.chars().count() as u32).min(30) / 2;
-    Some((total + if all_in_base { 40 } else { 0 } + if base_prefix { 25 } else { 0 } + exact).saturating_sub(extra_len))
+    let score = total as i32 + if all_in_base { 40 } else { 0 } + if base_prefix { 25 } else { 0 } + exact + shape;
+    Some((score.max(0) as u32).saturating_sub(extra_len))
 }
 
 /// Prefix and word-start bonuses, so "saf" prefers Safari over "Sound Affects".
+/// Matched positions form at most three runs, each beginning a word.
+fn acronym_like(text: &str, indices: &mut [u32]) -> bool {
+    indices.sort_unstable();
+    let chars: Vec<char> = text.chars().collect();
+    let word_start = |i: usize| {
+        i == 0 || {
+            let (p, c) = (chars[i - 1], chars[i]);
+            !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()) || (p.is_alphabetic() != c.is_alphabetic())
+        }
+    };
+    let mut runs = 0;
+    for (k, &i) in indices.iter().enumerate() {
+        if k == 0 || indices[k - 1] + 1 != i {
+            runs += 1;
+            if runs > 3 || !word_start(i as usize) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn name_bonus(name: &str, q_lower: &str) -> u32 {
     let n = name.to_lowercase();
-    if n == q_lower {
-        80
-    } else if n.starts_with(q_lower) {
+    // Punctuation-blind too: "wifi" is "Wi-Fi", "imovie" is "iMovie".
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (ns, qs) = (squash(&n), squash(q_lower));
+    if n == q_lower || (!qs.is_empty() && ns == qs) {
+        110
+    } else if n.starts_with(q_lower) || (!qs.is_empty() && ns.starts_with(&qs)) {
         50
     } else if n.split([' ', '-', '_', '.']).any(|w| w.starts_with(q_lower)) {
         25
+    } else if words_start_words(&n, q_lower) {
+        // "sys set" → System Settings, "act mon" → Activity Monitor.
+        40
     } else {
         0
     }
 }
 
+/// Every word of a multi-word query starts a different word of `name`, in
+/// order ("vs code" → Visual Studio Code). Both lower-case.
+fn words_start_words(name: &str, q: &str) -> bool {
+    let q: Vec<&str> = q.split_whitespace().collect();
+    if q.len() < 2 {
+        return false;
+    }
+    let mut words = name.split([' ', '-', '_', '.']).filter(|w| !w.is_empty());
+    q.iter().all(|qw| words.any(|w| w.starts_with(qw)))
+}
+
+/// Of two equally good matches, the name with less beyond the query wins
+/// ("Bluetooth" over "Bluetooth File Exchange").
+fn extra_len(name: &str, q_lower: &str) -> u32 {
+    (name.chars().count().saturating_sub(q_lower.chars().count()) as u32).min(30) / 3
+}
+
+/// zoxide-style frecency (Glint's own opens plus your zoxide database) as a
+/// score bonus: a folder you `cd` into daily clearly outranks a one-off.
 fn frecency_bonus(frec: f64) -> u32 {
-    if frec <= 0.0 { 0 } else { ((1.0 + frec).ln() * 14.0).min(70.0) as u32 }
+    if frec <= 0.0 { 0 } else { ((1.0 + frec).ln() * 22.0).min(120.0) as u32 }
+}
+
+/// macOS's record of how much you use an app (`kMDItemUseCount`), faded by
+/// how long ago you last opened it.
+fn usage_bonus(uses: u32, last_used: u64) -> u32 {
+    if uses == 0 {
+        return 0;
+    }
+    let age_days = crate::frecency::now().saturating_sub(last_used) / 86_400;
+    let fade = match age_days {
+        0 => 1.0,
+        1..=6 => 0.8,
+        7..=30 => 0.6,
+        _ => 0.35,
+    };
+    ((1.0 + uses as f64).ln() * 10.0 * fade).min(90.0) as u32
 }
 
 /// Convenience used by the UI for the empty-query state.
 pub fn command_title(id: CommandId) -> &'static str {
     COMMANDS.iter().find(|c| c.id == id).map_or("", |c| c.title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn score(q: &str, path: &str) -> Option<u32> {
+        let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+        let mut m = Matcher::new(MatchConfig::DEFAULT.match_paths());
+        path_score(&pattern, path, &mut m, &mut Vec::new(), &mut Vec::new())
+    }
+
+    #[test]
+    fn acronyms_yes_scatter_no() {
+        assert!(score("qrep", "Documents/Quarterly Report Q3 2026.pdf").is_some());
+        assert!(score("hpsweep", "GlintBench/Hyperparameter Sweep Results.csv").is_some());
+        assert!(score("itinerery", "x/initial_conditions_and_moment_restrictions_in_dynamic_panel_data_models.json").is_none());
+        assert!(score("cargo", "code/amber/rust/git/notes/old.txt").is_none());
+        assert!(score("readme", "proj/README.md").is_some());
+        assert!(score("itinerery", "Lecture 3/classification_datasets/nursery.csv").is_none());
+        assert!(score("srcmain", "glint/src/main.rs").is_some());
+        assert!(
+            score("thesis", "Docs/Dissertation-and-Thesis-Template.zip") > score("thesis", "News/The Times of Israel.js"),
+            "an intact match beats letters gathered across words"
+        );
+    }
 }
