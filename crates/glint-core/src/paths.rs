@@ -3,9 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// The home folder. `GLINT_HOME` overrides it for Glint alone (config,
+/// state, what gets indexed) while child processes such as `claude` keep the
+/// real one; `scripts/demo/record.sh` uses this to record in a sandbox.
 pub fn home() -> &'static Path {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")))
+    HOME.get_or_init(|| {
+        std::env::var_os("GLINT_HOME")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    })
 }
 
 /// `~/foo` → `/Users/me/foo`. Anything else is returned unchanged.
@@ -52,9 +60,7 @@ pub fn tilde(p: &Path) -> String {
 
 /// Where Glint keeps its state (frecency database, lock file).
 pub fn data_dir() -> PathBuf {
-    let dir = dirs::data_dir()
-        .unwrap_or_else(|| home().join("Library/Application Support"))
-        .join("Glint");
+    let dir = home().join("Library/Application Support/Glint");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

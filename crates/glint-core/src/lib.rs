@@ -17,6 +17,7 @@ pub mod item;
 pub mod paths;
 pub mod search;
 pub mod theme;
+pub mod watch;
 
 pub use config::Config;
 pub use item::{Action, Item, Kind};

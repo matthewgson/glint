@@ -1,13 +1,14 @@
 //! The query pipeline: one keystroke in, ranked sections out.
 //!
-//! Everything except file matching is synchronous and takes microseconds
-//! (a few hundred apps/commands, a few thousand frecent folders). File
-//! matching runs on nucleo's worker pool; [`Engine::search`] returns whatever
-//! is ready within a couple of milliseconds and [`Engine::refresh_files`]
-//! fills in the rest when the worker signals.
+//! Everything is synchronous: apps, commands and frecent folders take
+//! microseconds, and the file index scans ~100k paths in about a
+//! millisecond across all cores. While the index is still being built (or
+//! FSEvents adds paths), the `notify` callback fires and
+//! [`Engine::refresh_files`] re-runs the file part.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -21,15 +22,14 @@ use crate::files::FileIndex;
 use crate::frecency::Frecency;
 use crate::item::{Action, Item, Kind};
 use crate::paths;
+use crate::watch::Watcher;
 
 const MAX_APPS: usize = 6;
 const MAX_COMMANDS: usize = 4;
 const MAX_FOLDERS: usize = 4;
 const MAX_FILES: usize = 8;
 /// How many raw file matches to re-rank (basename + frecency bonuses).
-const FILE_RERANK_POOL: u32 = 200;
-/// How long `search` may block waiting for file matches before returning.
-const FILE_TICK_MS: u64 = 3;
+const FILE_RERANK_POOL: usize = 200;
 
 #[derive(Clone, Debug)]
 pub struct Section {
@@ -66,11 +66,14 @@ pub struct Engine {
     /// only recompute the file section.
     query: String,
     sync_sections: Vec<Section>,
+    /// Set by the FSEvents stream on the application folders.
+    apps_dirty: Arc<AtomicBool>,
+    _apps_watcher: Option<Watcher>,
 }
 
 impl Engine {
-    /// `notify` fires (from any thread) when asynchronous file results are
-    /// ready; the owner should then call [`Engine::refresh_files`].
+    /// `notify` fires (from any thread) when new indexed paths have
+    /// arrived; the owner should then call [`Engine::refresh_files`].
     pub fn new(config: Config, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
         let mut engine = Self {
             apps: Vec::new(),
@@ -83,6 +86,8 @@ impl Engine {
             pending_zoxide: None,
             query: String::new(),
             sync_sections: Vec::new(),
+            apps_dirty: Arc::new(AtomicBool::new(false)),
+            _apps_watcher: None,
             config,
         };
         engine.reload();
@@ -92,6 +97,11 @@ impl Engine {
     /// Rescan applications and files; re-import zoxide.
     pub fn reload(&mut self) {
         self.apps = apps::scan();
+        if self._apps_watcher.is_none() && self.config.files.watch {
+            let dirty = self.apps_dirty.clone();
+            let dirs = apps::search_dirs().into_iter().map(|(d, _)| d).collect();
+            self._apps_watcher = Watcher::new(dirs, vec![], false, 0.5, move |_| dirty.store(true, Ordering::Relaxed));
+        }
         self.files.rebuild(&self.config.files, self.config.file_roots());
         if self.config.files.import_zoxide {
             let (tx, rx) = channel();
@@ -117,7 +127,7 @@ impl Engine {
     }
 
     pub fn last_index_ms(&self) -> u64 {
-        self.files.last_index_ms.load(std::sync::atomic::Ordering::Relaxed)
+        self.files.last_index_ms.load(Ordering::Relaxed)
     }
 
     pub fn app_count(&self) -> usize {
@@ -147,6 +157,9 @@ impl Engine {
 
     pub fn search(&mut self, query: &str) -> Results {
         self.poll_zoxide();
+        if self.apps_dirty.swap(false, Ordering::Relaxed) {
+            self.apps = apps::scan();
+        }
         let q = query.trim();
         self.query = q.to_string();
         self.sync_sections.clear();
@@ -188,14 +201,20 @@ impl Engine {
         }
 
         self.files.set_query(q);
-        self.files.tick(FILE_TICK_MS);
+        self.assemble()
+    }
+
+    /// Block until file matching for the current query is complete and
+    /// return the final results (benchmarks and tests).
+    pub fn finish(&mut self) -> Results {
+        self.files.finish();
         self.assemble()
     }
 
     /// Call after the `notify` callback fired. Returns new results if the
     /// file section changed.
     pub fn refresh_files(&mut self) -> Option<Results> {
-        if self.query.is_empty() || !self.files.tick(0) {
+        if self.query.is_empty() || !self.files.refresh() {
             return None;
         }
         Some(self.assemble())
@@ -330,20 +349,23 @@ impl Engine {
             .collect();
         let mut hits: Vec<(u32, PathBuf, bool)> = Vec::new();
         for hit in self.files.top(FILE_RERANK_POOL) {
-            let Some(s) = path_score(&pattern, &hit.display, &mut self.path_matcher, &mut self.buf, &mut self.indices) else {
+            let Some(s) = path_score(&pattern, &hit.rel, &mut self.path_matcher, &mut self.buf, &mut self.indices) else {
                 continue;
             };
-            let path = paths::expand(&hit.display);
+            let path = hit.path.clone();
             if shown.contains(&path) {
                 continue;
             }
             // Shallower paths are usually what people mean.
-            let depth_penalty = (hit.display.matches('/').count() as u32).min(12);
+            let depth_penalty = (hit.rel.matches('/').count() as u32).min(12);
             let score = (s + frecency_bonus(self.frecency.score(&path))).saturating_sub(depth_penalty);
             hits.push((score, path, hit.is_dir));
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0));
         hits.into_iter()
+            // Deleted since indexing (the watcher only ever adds); lazy, so
+            // only what's shown is stat'ed.
+            .filter(|(_, path, _)| path.symlink_metadata().is_ok())
             .take(MAX_FILES)
             .map(|(score, path, is_dir)| {
                 if is_dir {
@@ -399,7 +421,13 @@ fn path_score(pattern: &Pattern, display: &str, matcher: &mut Matcher, buf: &mut
         total += atom.indices(hay, matcher, indices)? as u32;
         let (Some(&first), Some(&last)) = (indices.iter().min(), indices.iter().max()) else { continue };
         let len = atom.needle_text().len() as u32;
-        if atom.kind == AtomKind::Fuzzy && last - first + 1 > (len * 3).max(len + 6) {
+        // Letters scattered across folders (`c…a…r…g…o` in five directory
+        // names) are noise. A match is kept if it is compact, or if it lies
+        // within the file name (acronyms: "qrep" → Quarterly REPort.pdf).
+        if atom.kind == AtomKind::Fuzzy
+            && last - first + 1 > crate::files::max_span(len as usize) as u32
+            && first < base_start
+        {
             return None;
         }
         all_in_base &= first >= base_start;

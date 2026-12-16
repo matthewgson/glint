@@ -1,5 +1,6 @@
 //! Application discovery. Scanning the standard folders takes a few
-//! milliseconds, so it simply runs again on each index reload.
+//! milliseconds, so it simply runs again whenever FSEvents reports a change
+//! in one of them (an install, update or removal).
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +12,7 @@ pub struct App {
 
 /// Folders scanned for `.app` bundles, with how deep to descend into plain
 /// subfolders (e.g. `/Applications/Adobe Photoshop 2026/Photoshop.app`).
-fn search_dirs() -> Vec<(PathBuf, u8)> {
+pub fn search_dirs() -> Vec<(PathBuf, u8)> {
     let home = crate::paths::home();
     vec![
         (PathBuf::from("/Applications"), 2),

@@ -1,0 +1,38 @@
+# Played by `GLINT_DEMO` (see scripts/demo/record.sh). Each `mark` becomes a caption.
+mark Apps — fuzzy-matched, ranked by what you open most
+type saf
+wait 1400
+mark ⌥↩ opens a NEW instance of an app (e.g. a second Safari)
+wait 1800
+clear
+mark Files & folders — fuzzy, ~2 ms even across 100k files
+type qrep
+wait 1500
+clear
+type thesis ch2
+wait 1700
+clear
+mark Calculator
+type sqrt(2)*1e3 + 2^10
+wait 1700
+clear
+mark System commands & settings
+type dark
+wait 1300
+clear
+type bluetooth
+wait 1300
+clear
+mark ⇥ asks Claude Code — answers stream right into the panel
+type how do I undo my last git commit but keep the changes?
+wait 500
+tab
+wait_claude
+wait 3200
+mark ↩ follow up · ⌘↩ continue in your terminal
+type and if I already pushed it?
+wait 400
+ask
+wait_claude
+wait 3500
+quit

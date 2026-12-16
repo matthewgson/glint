@@ -35,6 +35,9 @@ pub struct FilesConfig {
     /// Also index Dropbox folders (found via `~/.dropbox/info.json`), which
     /// often live outside the home folder.
     pub include_dropbox: bool,
+    /// Keep the index live with FSEvents (new and renamed files show up
+    /// within ~100 ms, without rescanning).
+    pub watch: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -106,6 +109,7 @@ impl Default for FilesConfig {
             respect_gitignore: true,
             import_zoxide: true,
             include_dropbox: true,
+            watch: true,
         }
     }
 }
@@ -203,6 +207,7 @@ hidden = false
 respect_gitignore = true
 import_zoxide = true
 include_dropbox = true   # index Dropbox even when it lives on another volume
+watch = true             # pick up new files instantly via FSEvents
 # exclude = ["Library", "node_modules", "target", ...]
 
 [claude]

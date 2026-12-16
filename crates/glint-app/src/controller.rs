@@ -48,7 +48,7 @@ macro_rules! debug {
 /// hotkey, and never auto-hide. For screenshots and UI work while you keep
 /// using your Mac.
 pub fn passive_debug() -> bool {
-    std::env::var_os("GLINT_DEBUG_PIN").is_some()
+    std::env::var_os("GLINT_DEBUG_PIN").is_some() || std::env::var_os("GLINT_DEMO").is_some()
 }
 
 const SEARCH_PLACEHOLDER: &str = "Search apps, files, settings — ⇥ to ask Claude";
@@ -176,7 +176,8 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
     controller.install_status_item(delegate);
 
     let mut notice = config_error.map(|e| format!("Config error, using defaults — {e}"));
-    if !passive_debug() {
+    // `GLINT_NO_HOTKEY=1`: run without claiming the shortcut (benchmarks).
+    if !passive_debug() && std::env::var_os("GLINT_NO_HOTKEY").is_none() {
         match glint_core::hotkey::parse(&hotkey_spec).and_then(|hk| hotkey::register(hk, on_hotkey)) {
             Ok(reg) => *controller._hotkey.borrow_mut() = Some(reg),
             Err(e) => notice = Some(format!("Hotkey {hotkey_spec:?}: {e}")),
@@ -194,6 +195,10 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
         controller.set_placeholder(&format!("⚠︎ {n}"));
     }
 
+    if let Ok(script) = std::env::var("GLINT_DEMO") {
+        run_demo(script);
+    }
+
     // Development aid: `GLINT_DEBUG_QUERY="saf"` types a query after launch;
     // a leading `?` asks Claude instead (`GLINT_DEBUG_QUERY="?what is 2+2"`).
     if let Ok(q) = std::env::var("GLINT_DEBUG_QUERY") {
@@ -204,6 +209,62 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
             });
         });
     }
+}
+
+/// `GLINT_DEMO=<file>` plays a script against the (unfocused) panel, for
+/// recording demos (see `scripts/demo.sh`). One command per line:
+/// `type <text>`, `clear`, `down`, `up`, `tab`, `ask`, `esc`, `wait <ms>`,
+/// `wait_claude`, `mark <caption>` (printed with a Unix timestamp), `quit`.
+fn run_demo(script: String) {
+    let text = std::fs::read_to_string(&script).unwrap_or_default();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let step = |cmd: &'static str, arg: String| -> bool {
+            let (tx, rx) = std::sync::mpsc::channel();
+            DispatchQueue::main().exec_async(move || {
+                let busy = with(|c| c.demo_step(cmd, &arg)).unwrap_or(false);
+                let _ = tx.send(busy);
+            });
+            rx.recv().unwrap_or(false)
+        };
+        let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+        pause(800);
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+            match cmd {
+                "type" => {
+                    for ch in arg.chars() {
+                        step("char", ch.to_string());
+                        pause(if ch == ' ' { 140 } else { 95 });
+                    }
+                }
+                "wait" => pause(arg.parse().unwrap_or(500)),
+                "wait_claude" => {
+                    pause(300);
+                    while step("noop", String::new()) && start.elapsed().as_secs() < 300 {
+                        pause(100);
+                    }
+                }
+                "mark" => eprintln!("DEMO {:.3} {arg}", now()),
+                "quit" => {
+                    eprintln!("DEMO {:.3} END", now());
+                    DispatchQueue::main().exec_async(|| {
+                        let mtm = MainThreadMarker::new().unwrap();
+                        NSApplication::sharedApplication(mtm).terminate(None);
+                    });
+                    return;
+                }
+                "clear" => drop(step("clear", String::new())),
+                "down" => drop(step("down", String::new())),
+                "up" => drop(step("up", String::new())),
+                "tab" => drop(step("tab", String::new())),
+                "ask" => drop(step("ask", String::new())),
+                "esc" => drop(step("esc", String::new())),
+                other => eprintln!("glint demo: unknown command {other:?}"),
+            }
+        }
+    });
 }
 
 fn install_main_menu(mtm: MainThreadMarker) {
@@ -1017,25 +1078,67 @@ impl Controller {
                     self.hide();
                 }
             }
-            (48, Mode::Search) if !mods.shift => {
-                let q = self.field.stringValue().to_string();
-                let has_chat = !self.st.borrow().chat.blocks.is_empty();
-                if q.trim().is_empty() && has_chat {
-                    self.enter_claude_mode();
-                } else {
-                    let cwd = match self.selected_item() {
-                        Some(item) if item.kind == Kind::Folder => item.path().cloned().unwrap(),
-                        _ => paths::expand(&self.engine.borrow().config.claude.cwd),
-                    };
-                    // Asking "about" a selected folder: the query isn't the question.
-                    let folder_selected = self.selected_item().is_some_and(|i| i.kind == Kind::Folder);
-                    self.start_chat(if folder_selected { String::new() } else { q }, cwd);
-                }
-            }
+            (48, Mode::Search) if !mods.shift => self.tab(),
             (48, Mode::Claude) if mods.shift => self.leave_claude_mode(),
             _ => return self.handle_shortcut(&chars, mods, mode),
         }
         true
+    }
+
+    /// ⇥ in search mode: ask Claude about the query (or inside the selected
+    /// folder), or go back to the current conversation.
+    fn tab(&self) {
+        let q = self.field.stringValue().to_string();
+        let has_chat = !self.st.borrow().chat.blocks.is_empty();
+        if q.trim().is_empty() && has_chat {
+            self.enter_claude_mode();
+        } else {
+            let cwd = match self.selected_item() {
+                Some(item) if item.kind == Kind::Folder => item.path().cloned().unwrap(),
+                _ => paths::expand(&self.engine.borrow().config.claude.cwd),
+            };
+            // Asking "about" a selected folder: the query isn't the question.
+            let folder_selected = self.selected_item().is_some_and(|i| i.kind == Kind::Folder);
+            self.start_chat(if folder_selected { String::new() } else { q }, cwd);
+        }
+    }
+
+    /// One step of a `GLINT_DEMO` script. Returns whether Claude is busy.
+    fn demo_step(&self, cmd: &str, arg: &str) -> bool {
+        match cmd {
+            "char" => {
+                let text = format!("{}{arg}", self.field.stringValue());
+                self.field.setStringValue(&NSString::from_str(&text));
+                // Caret at the end, as if typed (not a selected block).
+                if let Some(editor) = self.field.currentEditor() {
+                    editor.setSelectedRange(objc2_foundation::NSRange::new(self.field.stringValue().length(), 0));
+                }
+                if self.st.borrow().mode == Mode::Search {
+                    self.on_text_changed();
+                }
+            }
+            "clear" => {
+                self.field.setStringValue(ns_string!(""));
+                if self.st.borrow().mode == Mode::Search {
+                    self.on_text_changed();
+                }
+            }
+            "down" => self.move_selection(1),
+            "up" => self.move_selection(-1),
+            "tab" => self.tab(),
+            "ask" => {
+                let text = self.field.stringValue().to_string();
+                self.field.setStringValue(ns_string!(""));
+                self.ask(text);
+            }
+            "esc" => {
+                if self.st.borrow().mode == Mode::Claude {
+                    self.leave_claude_mode();
+                }
+            }
+            _ => {}
+        }
+        self.st.borrow().chat.busy()
     }
 
     fn handle_shortcut(&self, chars: &str, mods: Mods, mode: Mode) -> bool {

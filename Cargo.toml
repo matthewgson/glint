@@ -10,7 +10,7 @@ rust-version = "1.89"  # File::try_lock
 
 [workspace.dependencies]
 glint-core = { path = "crates/glint-core" }
-nucleo = "0.5"
+rayon = "1"
 nucleo-matcher = "0.3"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }

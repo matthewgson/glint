@@ -3,6 +3,8 @@
 Rust workspace: `crates/glint-core` (engine, testable) + `crates/glint-app` (AppKit via objc2 0.6 / objc2-app-kit 0.3). See docs/ARCHITECTURE.md.
 
 - Test: `cargo test --workspace`. Benchmark: `cargo run --release -p glint-core --example bench -- [root] [queries…]`.
+- Head-to-head benchmark: `bench/run.sh [folder]` → `bench/RESULTS.md`. It times the Spotlight index, fzf, and Raycast's footprint. Don't edit the numbers in README.md by hand; re-run the benchmark.
+- Demo GIF: `scripts/demo/record.sh` (sandboxed via `GLINT_HOME`, scripted via `GLINT_DEMO`; the panel never takes focus). Never record against the real home folder: the GIF is public.
 - Bundle: `scripts/bundle.sh [--install]`.
 - `target/` lives in Dropbox and is marked `com.dropbox.ignored`; if it is ever deleted, re-run `xattr -w com.dropbox.ignored 1 target` after recreating it.
 
