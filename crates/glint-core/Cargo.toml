@@ -1,6 +1,6 @@
 [package]
 name = "glint-core"
-description = "Platform-independent search engine for Glint: indexing, fuzzy matching, frecency, calculator, Claude Code bridge."
+description = "Platform-independent search engine for Glint: indexing, fuzzy matching, frecency, calculator, Vim keybindings, Claude Code bridge."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

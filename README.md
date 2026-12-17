@@ -2,7 +2,9 @@
 
 **A blazing-fast, terminal-flavoured, vim-native launcher for macOS, written in Rust.**
 Find apps, files, folders, settings and commands as you type — and ask
-**Claude Code** a question without leaving the panel.
+**Claude Code** a question without leaving the panel. **Vim keybindings** come
+built in and on by default: <kbd>esc</kbd>, then `j`/`k`, `gg`/`G`, `yy`, `:q`
+([Vim mode →](#vim-mode)).
 
 ![Glint demo: apps, files, calculator, commands, and Claude Code answering in the panel](docs/demo.gif)
 
@@ -11,7 +13,7 @@ Find apps, files, folders, settings and commands as you type — and ask
   (Spotlight: ~1.7 s), 2 MB app, 36 MB memory with the whole index loaded
   (Raycast: 218 MB), 0% CPU idle. [Benchmarks →](bench/RESULTS.md)
 - **Native.** Pure Rust on AppKit (via `objc2`). No Electron, no web view.
-- **Vim keys, everywhere.** Type to search, <kbd>esc</kbd> for Normal mode:
+- **Vim keybindings, everywhere.** Type to search, <kbd>esc</kbd> for Normal mode:
   `j`/`k`, `gg`/`G`, `5j`, `⌃d`/`⌃u` through results, Claude answers and
   definitions; `l` open, `O` new instance, `-` reveal, `yy` yank, `dd` /
   `m` in clipboard history, `h` back, `/` search, `:q` `:restart` `:define`
