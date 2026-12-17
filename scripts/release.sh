@@ -82,7 +82,10 @@ NEW=$(comm -13 <(echo "$BEFORE") <(brew list --formula -1 | sort) | grep -vx gli
 [ -n "$NEW" ] && brew uninstall -q --ignore-dependencies $NEW
 
 echo "==> 4/4 Verify: reinstall from the bottle, restart Glint"
-brew reinstall -q "$FORMULA"
+# (Not `brew reinstall`: it keeps the --build-bottle option and compiles again.)
+brew uninstall -q "$FORMULA"
+brew install -q "$FORMULA"
+grep -q '"poured_from_bottle": *true' "$(brew --prefix "$FORMULA")/INSTALL_RECEIPT.json" || die "glint was not poured from the bottle"
 [ "$(glint --version)" = "glint $V" ] || die "installed glint is not $V"
 AGENT="gui/$(id -u)/app.glint.Glint"
 launchctl print "$AGENT" >/dev/null 2>&1 && launchctl kickstart -k "$AGENT"
