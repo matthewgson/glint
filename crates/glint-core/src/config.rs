@@ -21,10 +21,24 @@ pub struct Config {
     pub update: UpdateConfig,
     pub clipboard: ClipboardConfig,
     pub dictionary: DictionaryConfig,
+    pub vim: VimConfig,
     /// Extra search shortcuts (`keyword = "https://…{query}"`), see `shortcuts.rs`.
     pub shortcuts: BTreeMap<String, crate::shortcuts::ShortcutConfig>,
     /// Extra Claude actions on selected text, see `textactions.rs`.
     pub text_actions: Vec<crate::textactions::TextAction>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct VimConfig {
+    /// Vim keys: esc → Normal mode (j/k, gg/G, yy, dd, :, ?), i → Insert.
+    pub enabled: bool,
+}
+
+impl Default for VimConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -160,6 +174,7 @@ impl Default for Config {
             update: UpdateConfig::default(),
             clipboard: ClipboardConfig::default(),
             dictionary: DictionaryConfig::default(),
+            vim: VimConfig::default(),
             shortcuts: BTreeMap::new(),
             text_actions: Vec::new(),
         }
@@ -313,6 +328,12 @@ hotkey = "ctrl+cmd+v"  # opens the history directly; "" for none
 max_items = 500
 keep_days = 30         # pinned entries are kept forever
 # ignore_apps = ["com.1password.1password"]   # never record copies from these
+
+# Vim keys. The panel opens in Insert mode (just type); esc → Normal mode:
+# j/k gg/G ⌃d/⌃u to move, l/o open, O new instance, - reveal, yy yank,
+# dd delete, m mark, h back, / search, : commands, ? help; esc again closes.
+[vim]
+enabled = true
 
 # The Mac's dictionaries, offline: "define liquidity" (or def, dict, 사전)
 # shows every dictionary enabled in Dictionary.app (thesaurus, 영한, …).

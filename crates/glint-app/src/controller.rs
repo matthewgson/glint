@@ -15,6 +15,7 @@ use dispatch2::DispatchQueue;
 use glint_core::claude::{self, Event as ClaudeEvent};
 use glint_core::clipboard::{self as clips, ClipKind, History};
 use glint_core::dictionary::{self, Entry as DictEntry, Sty};
+use glint_core::vim::{self, Cmd as VimCmd, Ex};
 use glint_core::commands::CommandId;
 use glint_core::{Action, Config, Engine, Item, Kind, Results, paths};
 use objc2::rc::Retained;
@@ -148,6 +149,8 @@ struct State {
     /// A one-word query's definition, found in the background, kept so
     /// later (file) results for the same query still show it.
     dict_hint: Option<(String, Item)>,
+    /// The key cheat sheet (`?`) is shown instead of the results list.
+    help: bool,
 }
 
 struct DictView {
@@ -195,6 +198,15 @@ pub struct Controller {
     asked_ax: Cell<bool>,
     /// Latest background dictionary lookup (older answers are dropped).
     dict_gen: Cell<u64>,
+    /// Vim keys: on (config, `:set novim`), in Normal mode, pending keys,
+    /// typing a `:` command (and the query to restore after it).
+    vim_on: Cell<bool>,
+    vim_normal: Cell<bool>,
+    vim_keys: RefCell<vim::Keys>,
+    ex_mode: Cell<bool>,
+    ex_saved: RefCell<String>,
+    /// A short note in the status line until the next key ("yanked").
+    flash: RefCell<Option<String>>,
     /// The user moved the selection by hand since the last keystroke; async
     /// file results then keep it instead of jumping back to the top hit.
     user_moved: Cell<bool>,
@@ -220,6 +232,7 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
         let _ = c.set(controller.clone());
     });
 
+    controller.vim_on.set(controller.engine.borrow().config.vim.enabled);
     controller.set_placeholder(SEARCH_PLACEHOLDER);
     install_main_menu(mtm);
     controller.install_key_monitor();
@@ -707,6 +720,7 @@ impl Controller {
                 search_text: String::new(),
                 dict: None,
                 dict_hint: None,
+                help: false,
                 chat: Chat { handle: None, session_id: None, cwd: claude_cwd, blocks: Vec::new(), started: None, text: None },
             }),
             icons: RefCell::new(HashMap::new()),
@@ -722,6 +736,12 @@ impl Controller {
             selection: RefCell::new(None),
             asked_ax: Cell::new(false),
             dict_gen: Cell::new(0),
+            vim_on: Cell::new(false),
+            vim_normal: Cell::new(false),
+            vim_keys: RefCell::new(vim::Keys::default()),
+            ex_mode: Cell::new(false),
+            ex_saved: RefCell::new(String::new()),
+            flash: RefCell::new(None),
             user_moved: Cell::new(false),
             _delegate: delegate.retain(),
             _hotkey: RefCell::new(None),
@@ -795,6 +815,32 @@ impl Controller {
             self.enter_clipboard_mode();
             self.field.setStringValue(&NSString::from_str(rest));
             self.on_text_changed();
+        } else if let Some((query, keys)) = q.strip_prefix("vim:").and_then(|r| r.split_once('|')) {
+            // `vim:saf|j j y y`: type a query, esc to Normal mode, then the keys.
+            self.field.setStringValue(&NSString::from_str(query));
+            self.on_text_changed();
+            self.set_vim_normal(true);
+            for key in keys.split(' ').filter(|k| !k.is_empty()) {
+                if key == ":" {
+                    self.enter_ex();
+                    continue;
+                }
+                if self.ex_mode.get() && key == "<CR>" {
+                    self.run_ex();
+                    continue;
+                }
+                if self.ex_mode.get() {
+                    let line = format!("{}{}", self.field.stringValue(), key.replace('_', " "));
+                    self.field.setStringValue(&NSString::from_str(&line));
+                    continue;
+                }
+                let cmd = self.vim_keys.borrow_mut().feed(key);
+                let mode = self.st.borrow().mode;
+                match cmd {
+                    Some(cmd) => self.vim_cmd(cmd, mode),
+                    None => self.update_footer(),
+                }
+            }
         } else if let Some((title, text)) = q.strip_prefix("act:").and_then(|r| r.split_once('|')) {
             *self.selection.borrow_mut() = Some(text.to_string());
             self.run_text_action(title);
@@ -847,6 +893,11 @@ impl Controller {
             return;
         }
         self.capture_selection();
+        // Always open ready to type.
+        if self.ex_mode.get() {
+            self.cancel_ex();
+        }
+        self.set_vim_normal(false);
         self.panel.makeKeyAndOrderFront(None);
         self.panel.makeFirstResponder(Some(&self.field));
         // Select the previous query so typing replaces it (Spotlight behaviour).
@@ -955,6 +1006,434 @@ impl Controller {
             system::trusted(true);
         }
         false
+    }
+
+    // ------------------------------------------------------------------
+    // Vim keys
+    // ------------------------------------------------------------------
+
+    /// A key with vim keys on. `None`: not a vim key here, handle as usual.
+    fn vim_key(&self, ev: &NSEvent, mods: Mods, chars: &str, mode: Mode) -> Option<bool> {
+        let code = ev.keyCode();
+        if self.ex_mode.get() {
+            return match code {
+                53 => {
+                    self.cancel_ex();
+                    Some(true)
+                }
+                36 | 76 => {
+                    self.run_ex();
+                    Some(true)
+                }
+                _ => None,
+            };
+        }
+        if !self.vim_normal.get() {
+            // Insert mode: esc → Normal; ⌃w / ⌃u edit like a shell.
+            return match code {
+                53 => {
+                    self.set_vim_normal(true);
+                    Some(true)
+                }
+                _ if mods.ctrl && (chars == "w" || chars == "u") => {
+                    if let Some(editor) = self.field.currentEditor() {
+                        let action = if chars == "w" { sel!(deleteWordBackward:) } else { sel!(deleteToBeginningOfLine:) };
+                        let _: () = unsafe { msg_send![&*editor, performSelector: action, withObject: ptr::null::<AnyObject>()] };
+                    }
+                    Some(true)
+                }
+                _ => None,
+            };
+        }
+        // Normal mode: every key is a command (or swallowed).
+        if code == 53 {
+            self.vim_keys.borrow_mut().reset();
+            if self.in_subview() {
+                self.vim_back();
+            } else {
+                self.hide();
+            }
+            return Some(true);
+        }
+        let key = match code {
+            36 | 76 => "<CR>".to_string(),
+            48 if mods.shift => return Some(self.vim_back_bool()),
+            48 => "<Tab>".to_string(),
+            125 => "<Down>".to_string(),
+            126 => "<Up>".to_string(),
+            51 => "<BS>".to_string(),
+            _ if mods.ctrl => format!("<C-{chars}>"),
+            _ => ev.characters().map(|s| s.to_string()).unwrap_or_default(),
+        };
+        if key.is_empty() {
+            return Some(true);
+        }
+        let cmd = self.vim_keys.borrow_mut().feed(&key);
+        match cmd {
+            Some(cmd) => self.vim_cmd(cmd, mode),
+            None => self.update_footer(),
+        }
+        Some(true)
+    }
+
+    fn vim_back_bool(&self) -> bool {
+        self.vim_back();
+        true
+    }
+
+    /// Showing something other than the search results.
+    fn in_subview(&self) -> bool {
+        let st = self.st.borrow();
+        st.mode != Mode::Search || st.dict.is_some() || st.help
+    }
+
+    /// Reading (Claude, a definition, help) rather than choosing from a list.
+    fn in_document(&self) -> bool {
+        let st = self.st.borrow();
+        st.mode == Mode::Claude || (st.mode == Mode::Search && (st.dict.is_some() || st.help))
+    }
+
+    fn set_vim_normal(&self, normal: bool) {
+        let normal = normal && self.vim_on.get();
+        self.vim_normal.set(normal);
+        self.vim_keys.borrow_mut().reset();
+        if let Some(editor) = self.field.currentEditor()
+            && let Ok(tv) = editor.downcast::<NSTextView>()
+        {
+            // No blinking caret in Normal mode: typing doesn't type.
+            let color = if normal { NSColor::clearColor() } else { style::ui().cursor.clone() };
+            tv.setInsertionPointColor(Some(&color));
+        }
+        self.refresh_prompt();
+        self.update_footer();
+    }
+
+    /// The prompt glyph shows the mode, starship-style: ❯ Insert, ❮ Normal.
+    fn refresh_prompt(&self) {
+        let ui = style::ui();
+        let normal = self.vim_normal.get();
+        let (glyph, color) = match (self.st.borrow().mode, normal, self.ex_mode.get()) {
+            (_, _, true) => (":", ui.accent.clone()),
+            (Mode::Claude, false, _) => ("✻", style::claude_color()),
+            (Mode::Claude, true, _) => ("✻", ui.green.clone()),
+            (Mode::Clipboard, false, _) => ("⧉", ui.accent.clone()),
+            (Mode::Clipboard, true, _) => ("⧉", ui.green.clone()),
+            (Mode::Search, false, _) => ("❯", ui.accent.clone()),
+            (Mode::Search, true, _) => ("❮", ui.green.clone()),
+        };
+        self.prompt.setStringValue(&NSString::from_str(glyph));
+        self.prompt.setTextColor(Some(&color));
+    }
+
+    fn mode_placeholder(&self) -> &'static str {
+        match self.st.borrow().mode {
+            Mode::Search => SEARCH_PLACEHOLDER,
+            Mode::Claude => "Ask Claude Code…",
+            Mode::Clipboard => "Search what you copied…",
+        }
+    }
+
+    fn vim_cmd(&self, cmd: VimCmd, mode: Mode) {
+        let doc = self.in_document();
+        let ui = style::ui();
+        let page_rows = ((self.results.bounds().size.height / ui.row_height).floor() as isize).max(1);
+        let page_px = self.claude_scroll.contentView().bounds().size.height;
+        let line_px = ui.body_font(false).boundingRectForFont().size.height.ceil() + 3.0;
+        match cmd {
+            VimCmd::Down(n) if doc => self.scroll_doc(line_px * n as f64),
+            VimCmd::Up(n) if doc => self.scroll_doc(-line_px * n as f64),
+            VimCmd::Down(n) => self.move_selection(n as isize),
+            VimCmd::Up(n) => self.move_selection(-(n as isize)),
+            VimCmd::Top if doc => self.scroll_doc(-1e9),
+            VimCmd::Bottom if doc => self.scroll_doc(1e9),
+            VimCmd::Top | VimCmd::Row(1) => self.move_selection(-100_000),
+            VimCmd::Bottom => self.move_selection(100_000),
+            VimCmd::Row(n) => {
+                self.move_selection(-100_000);
+                self.move_selection(n as isize - 1);
+            }
+            VimCmd::HalfDown if doc => self.scroll_doc(page_px / 2.0),
+            VimCmd::HalfUp if doc => self.scroll_doc(-page_px / 2.0),
+            VimCmd::PageDown if doc => self.scroll_doc(page_px - line_px),
+            VimCmd::PageUp if doc => self.scroll_doc(-(page_px - line_px)),
+            VimCmd::HalfDown => self.move_selection(page_rows / 2),
+            VimCmd::HalfUp => self.move_selection(-page_rows / 2),
+            VimCmd::PageDown => self.move_selection(page_rows),
+            VimCmd::PageUp => self.move_selection(-page_rows),
+            VimCmd::Open => match mode {
+                Mode::Claude => {
+                    let text_done = self.st.borrow().chat.text.is_some() && !self.st.borrow().chat.busy();
+                    if text_done {
+                        self.use_text_result(true);
+                    } else {
+                        self.set_vim_normal(false);
+                    }
+                }
+                Mode::Clipboard => {
+                    if let Some(id) = self.selected_clip() {
+                        self.paste_clip(id, Mods::default());
+                    }
+                }
+                Mode::Search if self.st.borrow().dict.is_some() => self.definition_return(),
+                Mode::Search => {
+                    if let Some(item) = self.selected_item() {
+                        self.activate(&item, Mods::default());
+                    }
+                }
+            },
+            VimCmd::OpenAlt | VimCmd::Reveal if mode == Mode::Search && !doc => {
+                if let Some(item) = self.selected_item() {
+                    let alt = cmd == VimCmd::Reveal;
+                    self.activate(&item, Mods { cmd: !alt, alt, ..Mods::default() });
+                }
+            }
+            VimCmd::Yank => self.yank(),
+            VimCmd::Put if mode == Mode::Clipboard => {
+                if let Some(id) = self.selected_clip() {
+                    self.paste_clip(id, Mods::default());
+                }
+            }
+            VimCmd::Put if mode == Mode::Search && !doc => {
+                let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                if let Some(s) = pb.stringForType(unsafe { objc2_app_kit::NSPasteboardTypeString }) {
+                    let line = s.to_string().lines().next().unwrap_or("").trim().to_string();
+                    self.field.setStringValue(&NSString::from_str(&line));
+                    self.on_text_changed();
+                }
+            }
+            VimCmd::Delete if mode == Mode::Clipboard => self.delete_clip(),
+            VimCmd::Mark if mode == Mode::Clipboard => self.pin_clip(),
+            VimCmd::Insert | VimCmd::Append | VimCmd::InsertStart | VimCmd::AppendEnd => {
+                self.set_vim_normal(false);
+                if let Some(editor) = self.field.currentEditor() {
+                    let len = self.field.stringValue().length();
+                    match cmd {
+                        VimCmd::InsertStart => editor.setSelectedRange(NSRange::new(0, 0)),
+                        VimCmd::Append | VimCmd::AppendEnd => editor.setSelectedRange(NSRange::new(len, 0)),
+                        _ => {}
+                    }
+                }
+            }
+            VimCmd::Change | VimCmd::Search => {
+                if cmd == VimCmd::Search && self.in_subview() {
+                    self.vim_back();
+                }
+                self.field.setStringValue(ns_string!(""));
+                self.on_text_changed();
+                self.set_vim_normal(false);
+            }
+            VimCmd::Ex => self.enter_ex(),
+            VimCmd::Help => self.show_help(),
+            VimCmd::Back => self.vim_back(),
+            VimCmd::Quit => self.hide(),
+            VimCmd::Claude if mode == Mode::Search => {
+                self.tab();
+                self.set_vim_normal(false);
+            }
+            _ => {}
+        }
+        self.refresh_prompt();
+        self.update_footer();
+    }
+
+    /// `h`: back to the search results from wherever you are.
+    fn vim_back(&self) {
+        let (mode, dict, help) = {
+            let st = self.st.borrow();
+            (st.mode, st.dict.is_some(), st.help)
+        };
+        match mode {
+            Mode::Claude => self.leave_claude_mode(),
+            Mode::Clipboard => self.leave_clipboard_mode(),
+            Mode::Search if help => {
+                self.st.borrow_mut().help = false;
+                self.on_text_changed();
+                self.layout();
+            }
+            Mode::Search if dict => {
+                self.field.setStringValue(ns_string!(""));
+                self.on_text_changed();
+            }
+            Mode::Search => {}
+        }
+        self.refresh_prompt();
+        self.update_footer();
+    }
+
+    /// `yy`: copy what's in front of you — the selected result's path or
+    /// value, Claude's answer, the definition.
+    fn yank(&self) {
+        let (mode, dict_text) = {
+            let st = self.st.borrow();
+            (st.mode, st.dict.as_ref().and_then(|d| d.entries.first().map(|e| e.text.clone())))
+        };
+        let text = match mode {
+            Mode::Claude => self.st.borrow().chat.blocks.iter().rev().find_map(|b| match b {
+                Block::Assistant(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            }),
+            Mode::Clipboard => {
+                if let Some(id) = self.selected_clip() {
+                    let clip = self.clips.borrow().get(id).cloned();
+                    if let Some(c) = clip {
+                        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                        crate::clipwatch::write(&pb, &c);
+                        self.clip_seen.set(pb.changeCount());
+                        *self.flash.borrow_mut() = Some("yanked".into());
+                    }
+                }
+                return;
+            }
+            Mode::Search if dict_text.is_some() => dict_text,
+            Mode::Search => self.selected_item().map(|item| match &item.action {
+                Action::Open(p) => p.to_string_lossy().into_owned(),
+                Action::Copy(t) => t.clone(),
+                Action::OpenUrl(u) => u.clone(),
+                _ => item.title.clone(),
+            }),
+        };
+        if let Some(t) = text {
+            crate::actions::copy_to_clipboard(&t);
+            let lines = t.lines().count();
+            *self.flash.borrow_mut() = Some(if lines > 1 { format!("{lines} lines yanked") } else { "yanked".into() });
+        }
+    }
+
+    fn scroll_doc(&self, dy: f64) {
+        let clip = self.claude_scroll.contentView();
+        let mut p = clip.bounds().origin;
+        let max = (self.claude_text.frame().size.height - clip.bounds().size.height).max(0.0);
+        p.y = (p.y + dy).clamp(0.0, max);
+        clip.scrollToPoint(p);
+        self.claude_scroll.reflectScrolledClipView(&clip);
+    }
+
+    fn enter_ex(&self) {
+        *self.ex_saved.borrow_mut() = self.field.stringValue().to_string();
+        self.ex_mode.set(true);
+        self.vim_normal.set(false);
+        self.field.setStringValue(ns_string!(""));
+        self.set_placeholder("q · qa · restart · e · clip · define word · update · reload · 42 · set novim · h");
+        if let Some(editor) = self.field.currentEditor()
+            && let Ok(tv) = editor.downcast::<NSTextView>()
+        {
+            tv.setInsertionPointColor(Some(&style::ui().cursor));
+        }
+        self.refresh_prompt();
+        self.update_footer();
+    }
+
+    /// Leave the command line, putting the query back.
+    fn cancel_ex(&self) {
+        self.ex_mode.set(false);
+        let saved = std::mem::take(&mut *self.ex_saved.borrow_mut());
+        self.field.setStringValue(&NSString::from_str(&saved));
+        self.set_placeholder(self.mode_placeholder());
+        self.set_vim_normal(true);
+    }
+
+    fn run_ex(&self) {
+        let line = self.field.stringValue().to_string();
+        self.cancel_ex();
+        match vim::parse_ex(&line) {
+            Ex::Close => self.hide(),
+            Ex::QuitGlint => NSApplication::sharedApplication(self.mtm).terminate(None),
+            Ex::Restart => self.restart(),
+            Ex::Config => self.open_config(),
+            Ex::Clipboard => self.enter_clipboard_mode(),
+            Ex::Define(word) => {
+                if self.st.borrow().mode != Mode::Search {
+                    self.vim_back();
+                }
+                self.field.setStringValue(&NSString::from_str(&format!("define {word}")));
+                self.on_text_changed();
+            }
+            Ex::Update => {
+                self.set_placeholder("Checking for updates…");
+                std::thread::spawn(|| check_for_update(true));
+            }
+            Ex::Reload => {
+                self.reload();
+                *self.flash.borrow_mut() = Some("reloaded".into());
+            }
+            Ex::Help => self.show_help(),
+            Ex::Row(n) => {
+                let mode = self.st.borrow().mode;
+                self.vim_cmd(VimCmd::Row(n), mode);
+            }
+            Ex::Vim(on) => {
+                self.vim_on.set(on);
+                *self.flash.borrow_mut() = Some(if on { "vim keys on" } else { "vim keys off (this session; [vim] in the config)" }.into());
+                self.set_vim_normal(on);
+            }
+            Ex::Unknown(c) => *self.flash.borrow_mut() = Some(format!("E492: Not an editor command: {c}")),
+        }
+        self.update_footer();
+    }
+
+    /// The key cheat sheet, in place of the results.
+    fn show_help(&self) {
+        if self.st.borrow().mode != Mode::Search {
+            self.vim_back();
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.help = true;
+            st.dict = None;
+            st.rows.clear();
+        }
+        self.results.set_rows(Vec::new(), None);
+        let ui = style::ui();
+        let out = NSMutableAttributedString::new();
+        let para = NSMutableParagraphStyle::new();
+        para.setParagraphSpacing(4.0);
+        // ~14 characters for the keys column (font metrics' max width is
+        // useless with Nerd Fonts' wide icon glyphs).
+        let key_w = (ui.body_font(true).pointSize() * 0.62 * 14.0).round();
+        para.setHeadIndent(key_w);
+        let tab = unsafe {
+            objc2_app_kit::NSTextTab::initWithTextAlignment_location_options(
+                objc2_app_kit::NSTextTab::alloc(),
+                objc2_app_kit::NSTextAlignment::Left,
+                key_w,
+                &objc2_foundation::NSDictionary::new(),
+            )
+        };
+        para.setTabStops(Some(&NSArray::from_retained_slice(&[tab])));
+        let push = |t: &str, font: &objc2_app_kit::NSFont, color: &NSColor| {
+            out.appendAttributedString(&style::attributed(t, &style::attrs_with_para(font, color, &para)));
+        };
+        let intro = NSMutableParagraphStyle::new();
+        intro.setParagraphSpacing(4.0);
+        out.appendAttributedString(&style::attributed("Vim keys\n", &style::attrs_with_para(&ui.headword_font(), &ui.fg, &intro)));
+        out.appendAttributedString(&style::attributed(
+            "The panel opens in Insert mode, so you can just type. Turn them off with :set novim, or [vim] enabled = false in the config.\n",
+            &style::attrs_with_para(&ui.small_font(), &ui.dim, &intro),
+        ));
+        for (section, keys) in vim::HELP {
+            push(&format!("\n{}\n", section.to_uppercase()), &ui.small_font(), &ui.green);
+            for (k, what) in *keys {
+                push(k, &ui.body_font(true), &ui.accent);
+                push(&format!("\t{what}\n"), &ui.body_font(false), &ui.fg);
+            }
+        }
+        if let Some(storage) = unsafe { self.claude_text.textStorage() } {
+            storage.setAttributedString(&out);
+        }
+        self.claude_text.scrollRangeToVisible(NSRange::new(0, 0));
+        self.layout();
+        self.update_footer();
+    }
+
+    fn vim_hints(&self, st: &State) -> Vec<(&'static str, &'static str)> {
+        match st.mode {
+            Mode::Claude if st.chat.text.is_some() && !st.chat.busy() => vec![("↩", "use result"), ("yy", "yank"), ("j/k", "scroll"), ("i", "refine"), ("h", "back")],
+            Mode::Claude => vec![("j/k", "scroll"), ("i", "reply"), ("yy", "yank"), ("h", "back"), ("q", "close")],
+            Mode::Clipboard => vec![("j/k", "move"), ("p", "paste"), ("yy", "copy"), ("dd", "delete"), ("m", "pin"), ("h", "back")],
+            Mode::Search if st.help => vec![("j/k", "scroll"), ("h", "back"), ("q", "close")],
+            Mode::Search if st.dict.is_some() => vec![("j/k", "scroll"), ("yy", "yank"), ("↩", "Dictionary.app"), ("⇥", "ask claude"), ("h", "back")],
+            Mode::Search => vec![("j/k", "move"), ("l", "open"), ("O", "new"), ("-", "reveal"), ("yy", "yank"), ("/", "search"), (":", "cmd"), ("?", "help")],
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1388,6 +1867,12 @@ impl Controller {
     // ------------------------------------------------------------------
 
     pub fn on_text_changed(&self) {
+        if self.ex_mode.get() {
+            return;
+        }
+        if std::mem::take(&mut self.st.borrow_mut().help) {
+            self.layout();
+        }
         let mode = self.st.borrow().mode;
         match mode {
             Mode::Search => {}
@@ -1861,6 +2346,15 @@ impl Controller {
         let mods = Mods::from(ev.modifierFlags());
         let chars = ev.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
         let mode = self.st.borrow().mode;
+        if self.flash.borrow_mut().take().is_some() {
+            self.update_footer();
+        }
+        if self.vim_on.get()
+            && !mods.cmd
+            && let Some(handled) = self.vim_key(ev, mods, &chars, mode)
+        {
+            return handled;
+        }
         match (ev.keyCode(), mode) {
             (125 | 126, Mode::Search) if self.st.borrow().dict.is_some() => {
                 let clip = self.claude_scroll.contentView();
@@ -2046,7 +2540,7 @@ impl Controller {
         let has_results = !self.st.borrow().rows.is_empty();
         let (body_h, show_list, show_claude) = match mode {
             Mode::Claude => (self.claude_content_height(), false, true),
-            Mode::Search if self.st.borrow().dict.is_some() => (self.claude_content_height(), false, true),
+            Mode::Search if self.st.borrow().dict.is_some() || self.st.borrow().help => (self.claude_content_height(), false, true),
             Mode::Search | Mode::Clipboard if has_results => {
                 (self.results.content_height().min(self.max_list_height) + 2.0 * pad, true, false)
             }
@@ -2158,11 +2652,28 @@ impl Controller {
                 (hints, format!("{state}claude · {}", paths::abbreviate(&st.chat.cwd)))
             }
         };
+        let mut hints = hints;
+        let normal = self.vim_on.get() && self.vim_normal.get();
+        if normal {
+            hints = self.vim_hints(&st);
+        } else if self.ex_mode.get() {
+            hints = vec![("↩", "run"), ("esc", "cancel"), (":h", "help")];
+        } else if self.vim_on.get() {
+            hints.retain(|h| h.0 != "esc");
+            hints.push(("esc", "normal mode"));
+        }
+        drop(st);
         let ui = style::ui();
         let keys = style::attrs(&ui.small_font(), &ui.accent, None);
         let labels = style::attrs(&ui.small_font(), &ui.dim, None);
         let out = NSMutableAttributedString::new();
-        for (i, (key, label)) in hints.iter().enumerate() {
+        let flash = self.flash.borrow().clone();
+        if let Some(f) = &flash {
+            // Messages go where Vim puts them: bottom left, until the next key.
+            let color = if f.starts_with('E') && f.contains(':') { &ui.red } else { &ui.accent };
+            out.appendAttributedString(&style::attributed(f, &style::attrs(&ui.small_font(), color, None)));
+        }
+        for (i, (key, label)) in hints.iter().enumerate().filter(|_| flash.is_none()) {
             if i > 0 {
                 out.appendAttributedString(&style::attributed("   ", &labels));
             }
@@ -2170,8 +2681,22 @@ impl Controller {
             out.appendAttributedString(&style::attributed(&format!(" {label}"), &labels));
         }
         self.footer_left.setAttributedStringValue(&out);
-        self.footer_right.setStringValue(&NSString::from_str(&right));
-        self.footer_right.setTextColor(Some(&ui.faint));
+        // Right: [NORMAL 2g] or a flash note, then the usual status.
+        let para = NSMutableParagraphStyle::new();
+        para.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+        para.setLineBreakMode(NSLineBreakMode::ByTruncatingHead);
+        let faint = style::attrs_with_para(&ui.small_font(), &ui.faint, &para);
+        let status = NSMutableAttributedString::new();
+        if normal {
+            let pending = self.vim_keys.borrow().pending().to_string();
+            let tag = if pending.is_empty() { "NORMAL".to_string() } else { format!("NORMAL {pending}") };
+            status.appendAttributedString(&style::attributed(&tag, &style::attrs_with_para(&ui.small_font(), &ui.green, &para)));
+            if !right.is_empty() {
+                status.appendAttributedString(&style::attributed(" · ", &faint));
+            }
+        }
+        status.appendAttributedString(&style::attributed(&right, &faint));
+        self.footer_right.setAttributedStringValue(&status);
     }
 }
 

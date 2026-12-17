@@ -1,6 +1,6 @@
 # Glint
 
-**A blazing-fast, terminal-flavoured launcher for macOS, written in Rust.**
+**A blazing-fast, terminal-flavoured, vim-native launcher for macOS, written in Rust.**
 Find apps, files, folders, settings and commands as you type — and ask
 **Claude Code** a question without leaving the panel.
 
@@ -11,6 +11,12 @@ Find apps, files, folders, settings and commands as you type — and ask
   (Spotlight: ~1.7 s), 2 MB app, 36 MB memory with the whole index loaded
   (Raycast: 218 MB), 0% CPU idle. [Benchmarks →](bench/RESULTS.md)
 - **Native.** Pure Rust on AppKit (via `objc2`). No Electron, no web view.
+- **Vim keys, everywhere.** Type to search, <kbd>esc</kbd> for Normal mode:
+  `j`/`k`, `gg`/`G`, `5j`, `⌃d`/`⌃u` through results, Claude answers and
+  definitions; `l` open, `O` new instance, `-` reveal, `yy` yank, `dd` /
+  `m` in clipboard history, `h` back, `/` search, `:q` `:restart` `:define`
+  commands, `?` for the cheat sheet. The prompt turns `❮` in Normal mode, like
+  your shell's vi-mode. On by default; `:set novim` or `[vim] enabled = false`.
 - **Looks like your terminal.** Reads your Ghostty theme, palette and font
   automatically; fzf-style pointer and match highlighting. Or switch to native
   Liquid Glass.
@@ -109,6 +115,27 @@ History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 | <kbd>esc</kbd> | Clear, then hide | Back to search |
 | <kbd>⌘,</kbd> | Open config | Open config |
 | <kbd>⌘R</kbd> | Restart Glint (also in the menu bar, or `glint restart`) | Restart Glint |
+
+### Vim mode
+
+On by default (`[vim] enabled = false` turns it off). The panel opens in
+Insert mode, so you just type; <kbd>esc</kbd> switches to Normal mode (the
+prompt becomes a green `❮` and the status line says `NORMAL`), <kbd>esc</kbd>
+again closes. Every view follows the same keys:
+
+| Normal mode | |
+|---|---|
+| `j` `k` · `5j` · `gg` `G` `5G` · `⌃d` `⌃u` `⌃f` `⌃b` | move through results — or scroll Claude's answer, a definition, the help |
+| `l` `o` ↩ · `O` · `-` | open · new instance (folder: terminal there) · reveal in Finder |
+| `yy` `Y` · `p` | yank the path / result / answer / definition · put the clipboard in the query |
+| `dd` `x` · `m` · `p` | clipboard history: delete · mark (pin) · paste |
+| `i` `a` `I` `A` · `cc` `S` `/` | Insert mode · clear and type a new query |
+| `h` · `q` `ZZ` · ⇥ | back to search · close · ask Claude |
+| `:` | `:q` `:qa` `:restart` `:e` (config) `:clip` `:define word` `:update` `:reload` `:42` `:set novim` `:h` |
+| `?` | the cheat sheet |
+
+In Insert mode <kbd>⌃w</kbd> deletes a word, <kbd>⌃u</kbd> to the start, and
+<kbd>⌃j</kbd>/<kbd>⌃k</kbd> (or <kbd>⌃n</kbd>/<kbd>⌃p</kbd>) move the selection.
 
 **Clipboard history** (<kbd>⌃⌘V</kbd>): <kbd>↩</kbd> paste · <kbd>⌘C</kbd> copy
 only · <kbd>⌘P</kbd> pin · <kbd>⌘⌫</kbd> delete. **Text actions**: when Claude

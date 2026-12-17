@@ -26,6 +26,7 @@ pub mod textactions;
 pub mod theme;
 pub mod typo;
 pub mod update;
+pub mod vim;
 pub mod watch;
 
 pub use config::Config;

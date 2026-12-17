@@ -17,7 +17,7 @@ The panel is a non-activating key panel: when shown normally it **takes the user
 GLINT_DEBUG=1 GLINT_DEBUG_PIN=1 GLINT_DEBUG_QUERY="saf" target/debug/glint
 ```
 
-`GLINT_DEBUG_PIN` shows the panel without focus or hotkey and never auto-hides. `GLINT_DEBUG_QUERY` also takes `clip:<filter>` (clipboard history), `sel:<text>` (pretend that text is selected) and `act:<Action title>|<text>` (run a Claude text action). Debug runs never watch the real clipboard; seed `<GLINT_HOME>/Library/Application Support/Glint/clipboard.jsonl` with fake entries instead. `cargo run -p glint-core --example define -- <word>` prints a dictionary entry as Glint formats it. Capture just its window with `screencapture -x -o -l<windowid>` (window id via `CGWindowListCopyWindowInfo`, owner "glint"). Stop only the instance you started.
+`GLINT_DEBUG_PIN` shows the panel without focus or hotkey and never auto-hides. `GLINT_DEBUG_QUERY` also takes `clip:<filter>` (clipboard history), `sel:<text>` (pretend that text is selected) and `act:<Action title>|<text>` (run a Claude text action). `vim:<query>|<keys>` types the query, goes to Normal mode and feeds space-separated keys (`vim:saf|j j`, `vim:|?`, `vim:|: define_word` for a `:` command, `_` = space). Debug runs never watch the real clipboard; seed `<GLINT_HOME>/Library/Application Support/Glint/clipboard.jsonl` with fake entries instead. `cargo run -p glint-core --example define -- <word>` prints a dictionary entry as Glint formats it. Capture just its window with `screencapture -x -o -l<windowid>` (window id via `CGWindowListCopyWindowInfo`, owner "glint"). Stop only the instance you started.
 
 ## objc2 gotchas seen here
 

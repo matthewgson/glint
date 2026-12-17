@@ -410,7 +410,8 @@ fn find_marks(s: &str) -> Vec<(usize, usize, Mark)> {
     while i < chars.len() {
         let (at, c) = chars[i];
         let prev = prev_char(i);
-        let boundary = prev.is_none_or(|p| !p.is_alphanumeric());
+        // (Hangul counts as a boundary: "명사1.용어" numbers its first sense.)
+        let boundary = prev.is_none_or(|p| !p.is_ascii_alphanumeric());
         // • sub-sense, ▸ example
         if c == '•' {
             out.push((at, c.len_utf8(), Mark::Bullet));
@@ -635,6 +636,8 @@ mod tests {
         assert!(p.iter().any(|l| l.starts_with("  1 좋아하는")), "{p:#?}");
         assert!(p.iter().any(|l| l.starts_with("  2 아끼는")), "{p:#?}");
         assert!(p.contains(&"파생어".to_string()), "{p:#?}");
+        let glued_number = Entry { dictionary: "뉴에이스 영한사전 / 뉴에이스 한영사전".into(), headword: "term".into(), text: "term | təːrm | 명사1.용어, 학술 용어 2.기간".into() };
+        assert_eq!(gist(&glued_number), "명사 · 용어, 학술 용어");
         let first = format(&ko).into_iter().find(|l| l.spans.first().is_some_and(|s| s.0 == "1 ")).unwrap();
         assert!(first.spans.iter().any(|s| s.1 == Sty::Example && s.0.contains("첫∼ | 짝∼")), "{first:#?}");
         assert_eq!(gist(&ko), "명사 · 좋아하는 마음의 상태");
