@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-cargo build --release -p glint-app
+cargo build --release --locked -p glint-app
 
 APP=target/Glint.app
 rm -rf "$APP"

@@ -161,6 +161,8 @@ pub struct Controller {
 /// Build everything. Called once from `applicationDidFinishLaunching:`.
 pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
     debug!("start");
+    // No config yet: a first launch, worth offering ⌘Space.
+    let first_run = !Config::path().exists();
     let (config, config_error) = Config::load();
     let system_dark = NSApplication::sharedApplication(mtm).effectiveAppearance().name().to_string().contains("Dark");
     style::init(&config.appearance, system_dark);
@@ -199,6 +201,13 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
         run_demo(script);
     }
 
+    if first_run && !passive_debug() && std::env::var_os("GLINT_NO_HOTKEY").is_none() && hotkey_spec != glint_core::setup::HOTKEY {
+        // After launch finishes, so the dialog comes up in front.
+        DispatchQueue::main().exec_async(|| {
+            with(|c| c.offer_setup());
+        });
+    }
+
     // Development aid: `GLINT_DEBUG_QUERY="saf"` types a query after launch;
     // a leading `?` asks Claude instead (`GLINT_DEBUG_QUERY="?what is 2+2"`).
     if let Ok(q) = std::env::var("GLINT_DEBUG_QUERY") {
@@ -208,6 +217,48 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
                 with(|c| c.debug_query(&q));
             });
         });
+    }
+}
+
+impl Controller {
+    /// First launch: offer to take ⌘Space over from Spotlight (what
+    /// `glint setup` does). One click; undo with `glint setup --undo`.
+    fn offer_setup(&self) {
+        use glint_core::setup::{self, Setup};
+        let alert = objc2_app_kit::NSAlert::new(self.mtm);
+        alert.setMessageText(ns_string!("Use ⌘Space for Glint?"));
+        alert.setInformativeText(ns_string!(
+            "Glint can take ⌘Space over from Spotlight and start at login. \
+             Spotlight keeps working from the menu bar.\n\n\
+             Undo any time: run `glint setup --undo` in a terminal."
+        ));
+        alert.addButtonWithTitle(ns_string!("Use ⌘Space"));
+        alert.addButtonWithTitle(ns_string!("Keep ⌥Space"));
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(self.mtm).activateIgnoringOtherApps(true);
+        if alert.runModal() != objc2_app_kit::NSAlertFirstButtonReturn {
+            return;
+        }
+        let exe = std::env::current_exe().map(|p| setup::stable_exe(&p)).unwrap_or_default();
+        match Setup::default().apply(&exe) {
+            Ok(report) => {
+                // Take the new hotkey now; no restart needed.
+                *self._hotkey.borrow_mut() = None;
+                let notice = match glint_core::hotkey::parse(setup::HOTKEY).and_then(|hk| hotkey::register(hk, on_hotkey)) {
+                    Ok(reg) => {
+                        *self._hotkey.borrow_mut() = Some(reg);
+                        report.warnings.first().map_or("Glint is on ⌘Space now".to_string(), |w| format!("⚠︎ {w}"))
+                    }
+                    Err(e) => format!("⚠︎ Hotkey ⌘Space: {e}"),
+                };
+                self.set_placeholder(&notice);
+                self.show();
+            }
+            Err(e) => {
+                self.set_placeholder(&format!("⚠︎ Setup failed: {e}"));
+                self.show();
+            }
+        }
     }
 }
 

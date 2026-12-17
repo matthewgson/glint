@@ -18,6 +18,7 @@ pub mod learn;
 pub mod rankspec;
 pub mod paths;
 pub mod search;
+pub mod setup;
 pub mod theme;
 pub mod typo;
 pub mod watch;

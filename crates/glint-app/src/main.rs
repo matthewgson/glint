@@ -1,13 +1,15 @@
 //! Glint — a fast, native macOS launcher.
 //!
-//! Usage: `glint [--background]`
+//! Usage: `glint [--background]`, `glint setup [--undo] [--yes]`
 //!   --background   start hidden (for login items); press the hotkey to show.
+//!   setup          make Glint the ⌘Space launcher (see `setup.rs`).
 
 mod actions;
 mod controller;
 mod delegate;
 mod hotkey;
 mod markdown;
+mod setup_cli;
 mod style;
 mod views;
 
@@ -21,12 +23,22 @@ fn main() {
         return;
     }
 
-    // One Glint at a time: a second launch just exits.
-    let lock_path = glint_core::paths::data_dir().join("glint.lock");
-    let lock = std::fs::File::create(&lock_path).expect("create lock file");
+    if std::env::args().nth(1).as_deref() == Some("setup") {
+        std::process::exit(setup_cli::run(std::env::args().skip(2).collect()));
+    }
+
+    // One Glint at a time: a second launch just exits. The lock file holds
+    // our pid so `glint setup` can restart us.
+    let lock_path = glint_core::setup::lock_path();
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).expect("create lock file");
     if lock.try_lock().is_err() {
         eprintln!("Glint is already running.");
         return;
+    }
+    {
+        use std::io::Write;
+        let _ = lock.set_len(0);
+        let _ = (&lock).write_all(std::process::id().to_string().as_bytes());
     }
 
     let mtm = MainThreadMarker::new().expect("must run on the main thread");

@@ -97,25 +97,42 @@ History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 | <kbd>esc</kbd> | Clear, then hide | Back to search |
 | <kbd>⌘,</kbd> | Open config | Open config |
 
-## Install (from source)
-
-Requires Rust 1.89+ and macOS 13+ (Liquid Glass needs macOS 26).
+## Install
 
 ```sh
-scripts/bundle.sh --install     # builds target/Glint.app and copies it to ~/Applications
-open ~/Applications/Glint.app   # then press ⌥Space
+brew install matthewgson/tap/glint
+glint setup          # make it your ⌘Space launcher
 ```
 
-Add Glint to **System Settings › General › Login Items** to start it at login.
-Launched from Finder or at login it stays hidden until the hotkey; run
-`target/release/glint` from a terminal to show it immediately.
+Homebrew builds Glint from source (about a minute; needs macOS 13+, and
+Liquid Glass needs macOS 26), so there's no unsigned download for Gatekeeper
+to block. Upgrade with `brew upgrade glint`.
 
 ### Replacing Spotlight on ⌘Space
 
-1. System Settings › Keyboard › Keyboard Shortcuts › Spotlight → untick *Show Spotlight search*.
-2. In `~/.config/glint/config.toml` set `hotkey = "cmd+space"` and restart Glint.
+`glint setup` does it in one step, and the first time you open Glint it offers
+the same thing in a dialog:
 
-(Raycast users: free ⌥Space in Raycast's settings, or pick another hotkey.)
+- turns off Spotlight's ⌘Space shortcut (applied at once, no logout;
+  Spotlight still works from the menu bar),
+- sets Glint's hotkey to ⌘Space,
+- starts Glint now and at every login.
+
+`glint setup --undo` restores everything (run it before `brew uninstall glint`).
+If Raycast is also on ⌘Space, setup tells you: change Raycast's hotkey in
+Raycast › Settings › General, or quit it.
+
+### From source
+
+Requires Rust 1.89+.
+
+```sh
+scripts/bundle.sh --install     # builds target/Glint.app and copies it to ~/Applications
+~/Applications/Glint.app/Contents/MacOS/glint setup
+```
+
+Run `target/release/glint` from a terminal to show Glint immediately; launched
+from Finder or at login it stays hidden until the hotkey.
 
 ## Configuration
 
