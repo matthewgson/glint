@@ -24,3 +24,24 @@ GLINT_DEBUG=1 GLINT_DEBUG_PIN=1 GLINT_DEBUG_QUERY="saf" target/debug/glint
 - `define_class!` uses `#[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]`; init via `msg_send![super(Self::alloc(mtm).set_ivars(..)), initWith…]`.
 - Views don't clip to bounds by default since macOS 14: call `setClipsToBounds(true)`.
 - objc2 checks message encodings in debug builds; avoid passing raw `CGColorRef` via `msg_send!` (use `NSBox` custom fill/border instead of layer colors).
+
+## Releasing (Homebrew)
+
+The formula lives in github.com/matthewgson/homebrew-tap (`Formula/glint.rb`); it
+builds with `scripts/bundle.sh`. For a new version:
+
+1. Bump `version` in `Cargo.toml`, commit, tag `vX.Y.Z`, push the tag, `gh release create vX.Y.Z`.
+2. In the tap: set `url` to the new tag tarball and `sha256` to
+   `curl -sL <url> | shasum -a 256`; remove the old `bottle do` block.
+3. Bottle (Apple silicon): `brew install --build-bottle matthewgson/tap/glint`,
+   `brew bottle --json --root-url=https://github.com/matthewgson/homebrew-tap/releases/download/glint-X.Y.Z matthewgson/tap/glint`,
+   upload the bottle renamed to the JSON's `filename` with
+   `gh release create glint-X.Y.Z -R matthewgson/homebrew-tap`, then
+   `brew bottle --merge --write --no-commit <json>` in the tap, commit, push.
+4. Check as a user would: `brew uninstall glint; brew untap matthewgson/tap; brew install matthewgson/tap/glint`
+   (pours in seconds, no `rust` installed). Run brew from `~`: untapping deletes the tap folder.
+
+Test `glint setup` only under `GLINT_HOME=<scratch>`: it then uses a scratch
+shortcuts file and doesn't touch launchd. Without it, it changes the real
+Spotlight shortcut and login items.
+
