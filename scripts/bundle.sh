@@ -33,7 +33,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP" >/dev/null
+# Sign with a stable identity when there is one ("Glint Code Signing" in the
+# keychain, or GLINT_SIGN_IDENTITY): macOS then keeps Glint's Accessibility
+# permission (paste, selected text) across updates. Ad hoc otherwise, which
+# ties the permission to this exact build.
+IDENTITY=${GLINT_SIGN_IDENTITY:-Glint Code Signing}
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
+  codesign --force --identifier app.glint.Glint --sign "$IDENTITY" "$APP" >/dev/null
+else
+  codesign --force --sign - "$APP" >/dev/null
+fi
 echo "Built $APP ($(du -sh "$APP" | cut -f1))"
 
 if [[ "${1:-}" == "--install" ]]; then

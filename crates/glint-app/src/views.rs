@@ -154,8 +154,17 @@ impl ResultsView {
     pub fn set_rows(&self, rows: Vec<Row>, selected: Option<usize>) {
         *self.ivars().rows.borrow_mut() = rows;
         self.ivars().selected.set(selected);
+        self.reveal_selected();
+    }
+
+    /// Scroll to the top, then just enough to show the selection. Call
+    /// again once the view has its final size (it may still have the old
+    /// results' height, even zero, when the rows are set).
+    pub fn reveal_selected(&self) {
         self.ivars().offset.set(0.0);
-        if let Some(i) = selected {
+        if let Some(i) = self.selected()
+            && self.bounds().size.height >= style::ui().row_height
+        {
             self.scroll_to(i);
         }
         self.setNeedsDisplay(true);

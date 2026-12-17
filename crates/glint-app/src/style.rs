@@ -194,6 +194,10 @@ impl Ui {
     pub fn body_font(&self, bold: bool) -> Retained<NSFont> {
         self.font(if self.terminal { self.size - 0.5 } else { 13.5 }, bold)
     }
+    /// A dictionary headword.
+    pub fn headword_font(&self) -> Retained<NSFont> {
+        self.font(if self.terminal { self.size + 5.0 } else { 21.0 }, true)
+    }
     pub fn heading_font(&self) -> Retained<NSFont> {
         self.font(if self.terminal { self.size } else { 15.0 }, true)
     }

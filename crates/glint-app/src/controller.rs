@@ -13,11 +13,13 @@ use std::time::Instant;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use glint_core::claude::{self, Event as ClaudeEvent};
+use glint_core::clipboard::{self as clips, ClipKind, History};
+use glint_core::dictionary::{self, Entry as DictEntry, Sty};
 use glint_core::commands::CommandId;
 use glint_core::{Action, Config, Engine, Item, Kind, Results, paths};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{MainThreadOnly, Message, msg_send, sel};
+use objc2::{AllocAnyThread, MainThreadOnly, Message, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSView, NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
     NSFocusRingType, NSGlassEffectView, NSImage, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
@@ -31,6 +33,7 @@ use objc2_foundation::{
 
 use crate::delegate::GlintDelegate;
 use crate::hotkey;
+use crate::system;
 use crate::markdown::{self, Style};
 use crate::style::{self, CLAUDE_PANE_HEIGHT};
 use crate::views::{FlippedView, GlintPanel, Icon, ResultsView, Row};
@@ -71,6 +74,10 @@ fn on_hotkey() {
     with(|c| c.toggle());
 }
 
+fn on_clipboard_hotkey() {
+    with(|c| c.toggle_clipboard());
+}
+
 #[derive(Clone, Copy, Default)]
 struct Mods {
     cmd: bool,
@@ -94,6 +101,14 @@ impl From<NSEventModifierFlags> for Mods {
 enum Mode {
     Search,
     Claude,
+    /// Browsing clipboard history (the search field filters it).
+    Clipboard,
+}
+
+/// A Claude action running on selected text: its answer can replace the selection.
+#[derive(Clone)]
+struct TextRun {
+    replaces: bool,
 }
 
 enum Block {
@@ -110,6 +125,8 @@ struct Chat {
     cwd: PathBuf,
     blocks: Vec<Block>,
     started: Option<Instant>,
+    /// Set for a text action's conversation.
+    text: Option<TextRun>,
 }
 
 impl Chat {
@@ -126,6 +143,17 @@ struct State {
     /// The search text to restore when leaving Claude mode.
     search_text: String,
     chat: Chat,
+    /// `define …`: the entries shown instead of the results list.
+    dict: Option<DictView>,
+    /// A one-word query's definition, found in the background, kept so
+    /// later (file) results for the same query still show it.
+    dict_hint: Option<(String, Item)>,
+}
+
+struct DictView {
+    word: String,
+    entries: Vec<DictEntry>,
+    suggestions: Vec<String>,
 }
 
 pub struct Controller {
@@ -154,11 +182,26 @@ pub struct Controller {
     placeholder_shift: Cell<Option<f64>>,
     /// A newer version is installed: restart into it once the panel hides.
     restart_pending: Cell<bool>,
+    /// Clipboard history, and the pasteboard change count last looked at.
+    clips: RefCell<History>,
+    clip_seen: Cell<isize>,
+    /// Don't record pasteboard changes (Glint borrowing it for ⌘C).
+    clip_paused: Cell<bool>,
+    /// The pasteboard as it was before Glint borrowed it.
+    clip_snapshot: RefCell<Option<system::Snapshot>>,
+    /// Text selected in the app Glint was opened over (Accessibility).
+    selection: RefCell<Option<String>>,
+    /// Asked macOS for the Accessibility permission already (once per run).
+    asked_ax: Cell<bool>,
+    /// Latest background dictionary lookup (older answers are dropped).
+    dict_gen: Cell<u64>,
     /// The user moved the selection by hand since the last keystroke; async
     /// file results then keep it instead of jumping back to the top hit.
     user_moved: Cell<bool>,
     _delegate: Retained<GlintDelegate>,
     _hotkey: RefCell<Option<hotkey::Registration>>,
+    _clip_hotkey: RefCell<Option<hotkey::Registration>>,
+    _clip_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
     _monitor: RefCell<Option<Retained<AnyObject>>>,
     _status_item: RefCell<Option<Retained<objc2_app_kit::NSStatusItem>>>,
 }
@@ -185,7 +228,7 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
     let mut notice = config_error.map(|e| format!("Config error, using defaults — {e}"));
     // `GLINT_NO_HOTKEY=1`: run without claiming the shortcut (benchmarks).
     if !passive_debug() && std::env::var_os("GLINT_NO_HOTKEY").is_none() {
-        match glint_core::hotkey::parse(&hotkey_spec).and_then(|hk| hotkey::register(hk, on_hotkey)) {
+        match glint_core::hotkey::parse(&hotkey_spec).and_then(|hk| hotkey::register(hk, hotkey::MAIN, on_hotkey)) {
             Ok(reg) => *controller._hotkey.borrow_mut() = Some(reg),
             Err(e) => notice = Some(format!("Hotkey {hotkey_spec:?}: {e}")),
         }
@@ -204,6 +247,28 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
 
     if let Ok(script) = std::env::var("GLINT_DEMO") {
         run_demo(script);
+    }
+
+    // Clipboard history.
+    let clip_cfg = controller.engine.borrow().config.clipboard.clone();
+    if clip_cfg.enabled {
+        *controller.clips.borrow_mut() = History::load(paths::data_dir().join("clipboard.jsonl"), clip_cfg.max_items, clip_cfg.keep_days);
+        controller.clip_seen.set(objc2_app_kit::NSPasteboard::generalPasteboard().changeCount());
+    }
+    // Debug runs never record your real clipboard.
+    if clip_cfg.enabled && !passive_debug() {
+        let block = RcBlock::new(|_: NonNull<objc2_foundation::NSTimer>| {
+            with(|c| c.poll_clipboard());
+        });
+        let timer = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.4, true, &block) };
+        timer.setTolerance(0.2);
+        *controller._clip_timer.borrow_mut() = Some(timer);
+        if !clip_cfg.hotkey.is_empty() && !passive_debug() && std::env::var_os("GLINT_NO_HOTKEY").is_none() {
+            match glint_core::hotkey::parse(&clip_cfg.hotkey).and_then(|hk| hotkey::register(hk, hotkey::CLIPBOARD, on_clipboard_hotkey)) {
+                Ok(reg) => *controller._clip_hotkey.borrow_mut() = Some(reg),
+                Err(e) => eprintln!("glint: clipboard hotkey {:?}: {e}", clip_cfg.hotkey),
+            }
+        }
     }
 
     // Auto-update (not for sandboxed or debug runs).
@@ -260,7 +325,7 @@ impl Controller {
             Ok(report) => {
                 // Take the new hotkey now; no restart needed.
                 *self._hotkey.borrow_mut() = None;
-                let notice = match glint_core::hotkey::parse(setup::HOTKEY).and_then(|hk| hotkey::register(hk, on_hotkey)) {
+                let notice = match glint_core::hotkey::parse(setup::HOTKEY).and_then(|hk| hotkey::register(hk, hotkey::MAIN, on_hotkey)) {
                     Ok(reg) => {
                         *self._hotkey.borrow_mut() = Some(reg);
                         report.warnings.first().map_or("Glint is on ⌘Space now".to_string(), |w| format!("⚠︎ {w}"))
@@ -276,6 +341,25 @@ impl Controller {
             }
         }
     }
+}
+
+/// macOS's spelling suggestions for a word no dictionary knows.
+fn spelling_guesses(word: &str) -> Vec<String> {
+    let checker = objc2_app_kit::NSSpellChecker::sharedSpellChecker();
+    let s = NSString::from_str(word);
+    let range = NSRange::new(0, s.length());
+    checker
+        .guessesForWordRange_inString_language_inSpellDocumentWithTag(range, &s, None, 0)
+        .map(|a| a.iter().map(|g| g.to_string()).filter(|g| dictionary::knows(g)).collect())
+        .unwrap_or_default()
+}
+
+/// Press ⌘V in the app in front once the panel is gone.
+fn paste_soon() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        system::press_cmd(system::KEY_V);
+    });
 }
 
 /// Check (and with Homebrew, install) an update; report on the main thread.
@@ -621,7 +705,9 @@ impl Controller {
                 results: Results::default(),
                 rows: Vec::new(),
                 search_text: String::new(),
-                chat: Chat { handle: None, session_id: None, cwd: claude_cwd, blocks: Vec::new(), started: None },
+                dict: None,
+                dict_hint: None,
+                chat: Chat { handle: None, session_id: None, cwd: claude_cwd, blocks: Vec::new(), started: None, text: None },
             }),
             icons: RefCell::new(HashMap::new()),
             width,
@@ -629,9 +715,18 @@ impl Controller {
             hiding: Cell::new(false),
             placeholder_shift: Cell::new(None),
             restart_pending: Cell::new(false),
+            clips: RefCell::new(History::default()),
+            clip_seen: Cell::new(-1),
+            clip_paused: Cell::new(false),
+            clip_snapshot: RefCell::new(None),
+            selection: RefCell::new(None),
+            asked_ax: Cell::new(false),
+            dict_gen: Cell::new(0),
             user_moved: Cell::new(false),
             _delegate: delegate.retain(),
             _hotkey: RefCell::new(None),
+            _clip_hotkey: RefCell::new(None),
+            _clip_timer: RefCell::new(None),
             _monitor: RefCell::new(None),
             _status_item: RefCell::new(None),
         }
@@ -695,7 +790,17 @@ impl Controller {
 
     fn debug_query(&self, q: &str) {
         debug!("debug query {q:?}");
-        if let Some(prompt) = q.strip_prefix('?') {
+        if let Some(rest) = q.strip_prefix("clip:") {
+            self.enter_clipboard_mode();
+            self.field.setStringValue(&NSString::from_str(rest));
+            self.on_text_changed();
+        } else if let Some((title, text)) = q.strip_prefix("act:").and_then(|r| r.split_once('|')) {
+            *self.selection.borrow_mut() = Some(text.to_string());
+            self.run_text_action(title);
+        } else if let Some(text) = q.strip_prefix("sel:") {
+            self.field.setStringValue(ns_string!(""));
+            self.got_selection(Some(text.to_string()), String::new());
+        } else if let Some(prompt) = q.strip_prefix('?') {
             let cwd = paths::expand(&self.engine.borrow().config.claude.cwd);
             self.start_chat(prompt.to_string(), cwd);
         } else {
@@ -740,6 +845,7 @@ impl Controller {
             self.panel.orderFrontRegardless();
             return;
         }
+        self.capture_selection();
         self.panel.makeKeyAndOrderFront(None);
         self.panel.makeFirstResponder(Some(&self.field));
         // Select the previous query so typing replaces it (Spotlight behaviour).
@@ -758,6 +864,18 @@ impl Controller {
         }
         if self.panel.isVisible() {
             self.panel.orderOut(None);
+        }
+        let (mode, text_run) = {
+            let st = self.st.borrow();
+            (st.mode, st.chat.text.is_some())
+        };
+        if mode == Mode::Clipboard {
+            self.leave_clipboard_mode();
+        }
+        // A text action is done with once you leave: open on search next time.
+        if mode == Mode::Claude && text_run {
+            self.st.borrow_mut().chat.text = None;
+            self.leave_claude_mode();
         }
         self.engine.borrow_mut().save();
         self.hiding.set(false);
@@ -821,16 +939,476 @@ impl Controller {
         crate::actions::open_in_text_editor(&Config::path());
     }
 
+    fn field_selection_empty(&self) -> bool {
+        self.field.currentEditor().is_none_or(|e| e.selectedRange().length == 0)
+    }
+
+    /// Ask macOS for the Accessibility permission (once per run).
+    fn ensure_accessibility(&self) -> bool {
+        if system::trusted(false) {
+            return true;
+        }
+        if !self.asked_ax.replace(true) {
+            system::trusted(true);
+        }
+        false
+    }
+
+    // ------------------------------------------------------------------
+    // Dictionary
+    // ------------------------------------------------------------------
+
+    /// `define word`: every dictionary's entry, formatted, in place of the list.
+    fn show_definition(&self, word: String) {
+        let entries = dictionary::lookup(&word, 3);
+        let suggestions = if entries.is_empty() { spelling_guesses(&word) } else { Vec::new() };
+        {
+            let mut st = self.st.borrow_mut();
+            st.rows.clear();
+            st.dict = Some(DictView { word, entries, suggestions });
+        }
+        self.results.set_rows(Vec::new(), None);
+        self.render_definition();
+        self.layout();
+        self.update_footer();
+    }
+
+    fn render_definition(&self) {
+        let st = self.st.borrow();
+        let Some(d) = &st.dict else { return };
+        let ui = style::ui();
+        let out = NSMutableAttributedString::new();
+        let para = |indent: u8, space_before: f64| {
+            let p = NSMutableParagraphStyle::new();
+            let x = 18.0 * indent as f64;
+            p.setFirstLineHeadIndent(x);
+            p.setHeadIndent(x + if indent > 0 { 18.0 } else { 0.0 });
+            p.setParagraphSpacingBefore(space_before);
+            p.setParagraphSpacing(3.0);
+            p.setLineSpacing(if ui.terminal { 2.0 } else { 1.5 });
+            p
+        };
+        let push = |text: &str, font: &objc2_app_kit::NSFont, color: &NSColor, p: &NSMutableParagraphStyle| {
+            out.appendAttributedString(&style::attributed(text, &style::attrs_with_para(font, color, p)));
+        };
+        if d.entries.is_empty() {
+            let p = para(0, 0.0);
+            push(&format!("No entry for “{}”
+", d.word), &ui.heading_font(), &ui.fg, &p);
+            if d.suggestions.is_empty() {
+                push("Not in any dictionary enabled in Dictionary.app (Settings › Dictionaries adds more, Korean included).", &ui.small_font(), &ui.dim, &p);
+            } else {
+                push("Did you mean  ", &ui.body_font(false), &ui.dim, &p);
+                for (i, s) in d.suggestions.iter().take(6).enumerate() {
+                    if i > 0 {
+                        push("  ·  ", &ui.body_font(false), &ui.faint, &p);
+                    }
+                    push(s, &ui.body_font(i == 0), if i == 0 { &ui.accent } else { &ui.fg }, &p);
+                }
+            }
+        }
+        let mut last_dict = "";
+        for (n, e) in d.entries.iter().enumerate() {
+            if e.dictionary != last_dict {
+                let p = para(0, if n == 0 { 0.0 } else { 14.0 });
+                push(&format!("{}
+", e.dictionary.to_uppercase()), &ui.small_font(), &ui.faint, &p);
+                last_dict = &e.dictionary;
+            }
+            for (i, line) in dictionary::format(e).iter().enumerate() {
+                let p = para(line.indent, if i == 0 && n > 0 && e.dictionary == d.entries[n - 1].dictionary { 8.0 } else { 0.0 });
+                for (text, sty) in &line.spans {
+                    let (font, color) = match sty {
+                        Sty::Headword if i == 0 => (ui.headword_font(), ui.fg.clone()),
+                        Sty::Headword => (ui.body_font(true), ui.fg.clone()),
+                        Sty::Pronunciation => (ui.body_font(false), ui.dim.clone()),
+                        Sty::PartOfSpeech => (ui.body_font(true), ui.accent.clone()),
+                        Sty::SenseNumber => (ui.body_font(true), ui.accent.clone()),
+                        Sty::Body => (ui.body_font(false), ui.fg.clone()),
+                        Sty::Example => (ui.body_font(false), ui.dim.clone()),
+                        Sty::Section => (ui.small_font(), ui.green.clone()),
+                        Sty::Label => (ui.small_font(), ui.code.clone()),
+                    };
+                    push(text, &font, &color, &p);
+                }
+                push("\n", &ui.body_font(false), &ui.fg, &p);
+            }
+        }
+        drop(st);
+        if let Some(storage) = unsafe { self.claude_text.textStorage() } {
+            storage.setAttributedString(&out);
+        }
+        self.claude_text.scrollRangeToVisible(NSRange::new(0, 0));
+    }
+
+    /// ↩ in the definition view.
+    fn definition_return(&self) {
+        let (word, first_guess) = {
+            let st = self.st.borrow();
+            let Some(d) = &st.dict else { return };
+            (d.word.clone(), if d.entries.is_empty() { d.suggestions.first().cloned() } else { None })
+        };
+        if let Some(g) = first_guess {
+            self.field.setStringValue(&NSString::from_str(&format!("define {g}")));
+            if let Some(editor) = self.field.currentEditor() {
+                editor.setSelectedRange(NSRange::new(self.field.stringValue().length(), 0));
+            }
+            return self.on_text_changed();
+        }
+        crate::actions::open_url(&format!("dict://{}", glint_core::shortcuts::encode(&word)));
+        self.hide();
+    }
+
+    /// A one-word query: look it up off the main thread, then add the
+    /// definition to the results if the query is still the same.
+    fn lookup_in_background(&self, word: String) {
+        let generation = self.dict_gen.get() + 1;
+        self.dict_gen.set(generation);
+        std::thread::spawn(move || {
+            let entries = dictionary::lookup(&word, 1);
+            let item = dictionary::summary_item(&word, &entries);
+            let Some(item) = item else { return };
+            DispatchQueue::main().exec_async(move || {
+                with(|c| {
+                    if c.dict_gen.get() != generation || c.st.borrow().mode != Mode::Search {
+                        return;
+                    }
+                    let q = c.field.stringValue().to_string();
+                    if q.trim() != word {
+                        return;
+                    }
+                    let results = {
+                        let mut st = c.st.borrow_mut();
+                        st.dict_hint = Some((st.results.query.clone(), item));
+                        st.results.clone()
+                    };
+                    if !c.user_moved.get() {
+                        c.show_results(results);
+                    }
+                });
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Selected text → Claude actions
+    // ------------------------------------------------------------------
+
+    /// Read the selection of the app Glint opens over, in the background;
+    /// if the search field is still untouched, list the Claude actions.
+    fn capture_selection(&self) {
+        *self.selection.borrow_mut() = None;
+        if !system::trusted(false) || std::env::var_os("GLINT_HOME").is_some() {
+            return;
+        }
+        let shown_with = self.field.stringValue().to_string();
+        std::thread::spawn(move || {
+            let text = system::selected_text();
+            DispatchQueue::main().exec_async(move || {
+                with(|c| c.got_selection(text, shown_with));
+            });
+        });
+    }
+
+    fn got_selection(&self, text: Option<String>, shown_with: String) {
+        let Some(text) = text else { return };
+        debug!("selection: {} chars", text.chars().count());
+        *self.selection.borrow_mut() = Some(text);
+        // Only take over if nothing was typed since the panel opened.
+        if self.panel.isVisible() && self.st.borrow().mode == Mode::Search && self.field.stringValue().to_string() == shown_with {
+            self.field.setStringValue(ns_string!(""));
+            self.on_text_changed();
+        }
+    }
+
+    fn run_text_action(&self, title: &str) {
+        let Some(action) = self.engine.borrow().text_actions.iter().find(|a| a.title == *title).cloned() else { return };
+        let selection = self.selection.borrow().clone();
+        match selection {
+            Some(text) => self.start_text_chat(action, text),
+            None => self.copy_selection_then(action),
+        }
+    }
+
+    /// No selection via Accessibility (some apps don't expose it): press ⌘C
+    /// in the app, take the text, put the clipboard back as it was.
+    fn copy_selection_then(&self, action: glint_core::textactions::TextAction) {
+        if !self.ensure_accessibility() {
+            self.set_placeholder("⚠︎ Allow Glint in System Settings › Privacy & Security › Accessibility, then try again");
+            self.field.setStringValue(ns_string!(""));
+            return;
+        }
+        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+        let before = pb.changeCount();
+        *self.clip_snapshot.borrow_mut() = Some(system::snapshot(&pb));
+        self.clip_paused.set(true);
+        self.panel.orderOut(None);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            system::press_cmd(system::KEY_C);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            DispatchQueue::main().exec_async(move || {
+                with(|c| {
+                    let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                    let copied = (pb.changeCount() != before)
+                        .then(|| pb.stringForType(unsafe { objc2_app_kit::NSPasteboardTypeString }))
+                        .flatten()
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.trim().is_empty());
+                    if let Some(snap) = c.clip_snapshot.borrow_mut().take()
+                        && pb.changeCount() != before
+                    {
+                        system::restore(&pb, &snap);
+                    }
+                    c.clip_seen.set(pb.changeCount());
+                    c.clip_paused.set(false);
+                    c.panel.makeKeyAndOrderFront(None);
+                    c.panel.makeFirstResponder(Some(&c.field));
+                    match copied {
+                        Some(text) => {
+                            *c.selection.borrow_mut() = Some(text.clone());
+                            c.start_text_chat(action, text);
+                        }
+                        None => {
+                            c.field.setStringValue(ns_string!(""));
+                            c.on_text_changed();
+                            c.set_placeholder("Select some text first, then open Glint");
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn start_text_chat(&self, action: glint_core::textactions::TextAction, text: String) {
+        self.start_chat(String::new(), paths::data_dir());
+        self.st.borrow_mut().chat.text = Some(TextRun { replaces: action.replaces });
+        let excerpt: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+        let more = if text.chars().count() > 160 { "…" } else { "" };
+        self.ask_shown(action.prompt(&text), format!("{} · “{excerpt}{more}”", action.title));
+        self.set_placeholder("Refine it: “more formal”, “shorter”… — ↩ on empty uses the result");
+    }
+
+    /// The answer of a text action: paste it over the selection (`paste`,
+    /// for actions that replace it), or copy it.
+    fn use_text_result(&self, paste: bool) {
+        let (result, replaces) = {
+            let st = self.st.borrow();
+            let text = st.chat.blocks.iter().rev().find_map(|b| match b {
+                Block::Assistant(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            });
+            (text, st.chat.text.as_ref().is_some_and(|r| r.replaces))
+        };
+        let Some(result) = result else { return };
+        crate::actions::copy_to_clipboard(&result);
+        self.hide();
+        if paste && replaces && self.ensure_accessibility() {
+            paste_soon();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Clipboard history
+    // ------------------------------------------------------------------
+
+    fn poll_clipboard(&self) {
+        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+        let n = pb.changeCount();
+        if n == self.clip_seen.replace(n) || self.clip_paused.get() {
+            return;
+        }
+        let front = system::frontmost_app();
+        let bundle = front.as_ref().and_then(|a| a.bundleIdentifier()).map(|s| s.to_string()).unwrap_or_default();
+        let app = front.as_ref().and_then(|a| a.localizedName()).map(|s| s.to_string()).unwrap_or_default();
+        let ignore = self.engine.borrow().config.clipboard.ignore_apps.clone();
+        if clips::should_skip(&crate::clipwatch::types(&pb), &bundle, &ignore) {
+            debug!("clipboard: skipped a concealed copy");
+            return;
+        }
+        let dir = self.clips.borrow().image_dir();
+        let Some((kind, text)) = crate::clipwatch::read(&pb, dir.as_deref()) else { return };
+        let mut h = self.clips.borrow_mut();
+        h.add(kind, &text, &app);
+        let _ = h.save();
+        drop(h);
+        if self.panel.isVisible() && self.st.borrow().mode == Mode::Clipboard {
+            self.show_clips();
+        }
+    }
+
+    pub fn toggle_clipboard(&self) {
+        if self.panel.isVisible() && self.panel.isKeyWindow() && self.st.borrow().mode == Mode::Clipboard {
+            return self.hide();
+        }
+        if !self.panel.isVisible() || !self.panel.isKeyWindow() {
+            self.show();
+        }
+        self.enter_clipboard_mode();
+    }
+
+    fn enter_clipboard_mode(&self) {
+        if !self.engine.borrow().config.clipboard.enabled {
+            self.set_placeholder("Clipboard history is off — [clipboard] enabled = true in the config");
+            self.field.setStringValue(ns_string!(""));
+            return self.on_text_changed();
+        }
+        if self.st.borrow().mode == Mode::Claude {
+            self.leave_claude_mode();
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            if st.mode == Mode::Search {
+                st.search_text = self.field.stringValue().to_string();
+            }
+            st.mode = Mode::Clipboard;
+        }
+        self.field.setStringValue(ns_string!(""));
+        let empty = self.clips.borrow().is_empty();
+        self.set_placeholder(if empty { "Nothing copied yet — copy something and it shows up here" } else { "Search what you copied…" });
+        if let Some(img) = symbol("doc.on.clipboard", 19.0, 0.23) {
+            self.search_icon.setImage(Some(&img));
+        }
+        self.prompt.setStringValue(ns_string!("⧉"));
+        self.show_clips();
+    }
+
+    fn leave_clipboard_mode(&self) {
+        let text = {
+            let mut st = self.st.borrow_mut();
+            st.mode = Mode::Search;
+            st.search_text.clone()
+        };
+        self.field.setStringValue(&NSString::from_str(&text));
+        self.set_placeholder(SEARCH_PLACEHOLDER);
+        if let Some(img) = symbol("magnifyingglass", 19.0, 0.23) {
+            self.search_icon.setImage(Some(&img));
+        }
+        self.prompt.setStringValue(ns_string!("❯"));
+        self.on_text_changed();
+    }
+
+    fn show_clips(&self) {
+        let q = self.field.stringValue().to_string();
+        let now = glint_core::frecency::now();
+        let h = self.clips.borrow();
+        let hits = h.search(&q, 300);
+        let to_item = |c: &clips::Clip| Item {
+            kind: Kind::Clip,
+            title: c.title(),
+            subtitle: c.subtitle(now),
+            action: Action::Paste(c.id),
+            icon_path: match c.kind {
+                ClipKind::Image => Some(PathBuf::from(&c.text)),
+                ClipKind::Files => c.text.lines().next().map(PathBuf::from),
+                ClipKind::Text => None,
+            },
+            symbol: Some(if c.kind == ClipKind::Text { "doc.plaintext" } else { "doc" }),
+            score: 0,
+            highlights: Vec::new(),
+        };
+        let mut sections = Vec::new();
+        if q.trim().is_empty() {
+            let pinned: Vec<Item> = hits.iter().filter(|c| c.pinned).map(|c| to_item(c)).collect();
+            if !pinned.is_empty() {
+                sections.push(glint_core::Section { title: "Pinned", items: pinned });
+            }
+            let rest: Vec<Item> = hits.iter().filter(|c| !c.pinned).map(|c| to_item(c)).collect();
+            if !rest.is_empty() {
+                sections.push(glint_core::Section { title: Kind::Clip.section_title(), items: rest });
+            }
+        } else if !hits.is_empty() {
+            sections.push(glint_core::Section { title: Kind::Clip.section_title(), items: hits.iter().map(|c| to_item(c)).collect() });
+        }
+        drop(h);
+        self.user_moved.set(false);
+        self.show_results(Results { query: q, sections });
+    }
+
+    fn selected_clip(&self) -> Option<u64> {
+        match self.selected_item()?.action {
+            Action::Paste(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// ↩ pastes the entry into the app Glint was opened over; ⌘ only copies.
+    fn paste_clip(&self, id: u64, mods: Mods) {
+        let Some(clip) = self.clips.borrow().get(id).cloned() else { return };
+        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+        crate::clipwatch::write(&pb, &clip);
+        // Move it to the top ourselves, keeping where it came from.
+        self.clip_seen.set(pb.changeCount());
+        {
+            let mut h = self.clips.borrow_mut();
+            h.add(clip.kind, &clip.text, &clip.app);
+            let _ = h.save();
+        }
+        self.hide();
+        if !mods.cmd && self.ensure_accessibility() {
+            paste_soon();
+        }
+    }
+
+    fn pin_clip(&self) {
+        if let Some(id) = self.selected_clip() {
+            let mut h = self.clips.borrow_mut();
+            h.toggle_pin(id);
+            let _ = h.save();
+            drop(h);
+            self.show_clips();
+        }
+    }
+
+    fn delete_clip(&self) {
+        if let Some(id) = self.selected_clip() {
+            let row = self.results.selected();
+            let mut h = self.clips.borrow_mut();
+            h.remove(id);
+            let _ = h.save();
+            drop(h);
+            self.show_clips();
+            // Keep the cursor where it was.
+            if let Some(r) = row {
+                let n = self.st.borrow().rows.len();
+                let target = r.min(n.saturating_sub(1));
+                if let Some(first) = self.results.selected() {
+                    self.results.move_selection(target as isize - first as isize);
+                }
+            }
+            self.update_footer();
+        }
+    }
+
     // ------------------------------------------------------------------
     // Search
     // ------------------------------------------------------------------
 
     pub fn on_text_changed(&self) {
-        if self.st.borrow().mode != Mode::Search {
-            return;
+        let mode = self.st.borrow().mode;
+        match mode {
+            Mode::Search => {}
+            Mode::Clipboard => return self.show_clips(),
+            Mode::Claude => return,
         }
         let q = self.field.stringValue().to_string();
         self.user_moved.set(false);
+        if let Some(word) = dictionary::parse_query(&q) {
+            return self.show_definition(word.to_string());
+        }
+        if self.st.borrow_mut().dict.take().is_some() {
+            self.layout();
+        }
+        if self.engine.borrow().config.dictionary.inline && dictionary::looks_like_word(&q) {
+            self.lookup_in_background(q.trim().to_string());
+        }
+        if q.trim().is_empty() {
+            let sel = self.selection.borrow().clone();
+            if let Some(sel) = sel {
+                let results = self.engine.borrow_mut().selection_results(&sel);
+                return self.show_results(results);
+            }
+        }
         let t = Instant::now();
         let results = self.engine.borrow_mut().search(&q);
         debug!("search {q:?}: {:?}", t.elapsed());
@@ -857,9 +1435,19 @@ impl Controller {
         self.update_footer();
     }
 
-    fn show_results(&self, results: Results) {
+    fn show_results(&self, mut results: Results) {
         {
             let mut st = self.st.borrow_mut();
+            if let Some((q, item)) = &st.dict_hint
+                && *q == results.query
+                && !results.sections.iter().any(|s| s.title == Kind::Dictionary.section_title())
+            {
+                // First when nothing is named like the word (no strong app,
+                // command or file hit); otherwise just above "Ask Claude".
+                let best = results.sections.iter().filter(|s| s.title != Kind::Claude.section_title()).flat_map(|s| s.items.first()).map(|i| i.score).max().unwrap_or(0);
+                let at = if best < 200 { 0 } else { results.sections.iter().position(|s| s.title == Kind::Claude.section_title()).unwrap_or(results.sections.len()) };
+                results.sections.insert(at, glint_core::Section { title: Kind::Dictionary.section_title(), items: vec![item.clone()] });
+            }
             st.rows.clear();
             for section in &results.sections {
                 st.rows.push(None);
@@ -871,6 +1459,7 @@ impl Controller {
         let first = self.st.borrow().rows.iter().position(Option::is_some);
         self.results.set_rows(rows, first);
         self.layout();
+        self.results.reveal_selected();
         self.update_footer();
     }
 
@@ -894,6 +1483,19 @@ impl Controller {
     }
 
     fn icon_for(&self, item: &Item) -> Icon {
+        // Copied images show themselves.
+        if item.kind == Kind::Clip
+            && let Some(path) = item.icon_path.as_ref().filter(|p| p.extension().is_some_and(|e| e == "png") && p.starts_with(paths::data_dir()))
+        {
+            let mut cache = self.icons.borrow_mut();
+            let img = cache
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&path.to_string_lossy())).unwrap_or_default()
+                })
+                .clone();
+            return Icon::Image(img);
+        }
         if let Some(path) = &item.icon_path {
             let mut cache = self.icons.borrow_mut();
             if cache.len() > 4000 {
@@ -914,6 +1516,10 @@ impl Controller {
             Kind::Setting => NSColor::systemGrayColor(),
             Kind::Command if item.subtitle == "Glint" => NSColor::systemIndigoColor(),
             Kind::Command if item.subtitle == "Claude Code" => style::claude_color(),
+            Kind::TextAction => style::claude_color(),
+            Kind::Web => NSColor::systemTealColor(),
+            Kind::Dictionary => NSColor::systemBrownColor(),
+            Kind::Clip => NSColor::systemGrayColor(),
             _ => NSColor::systemBlueColor(),
         };
         let glyph = symbol(item.symbol.unwrap_or("questionmark"), 13.0, 0.3)
@@ -961,11 +1567,22 @@ impl Controller {
                 return;
             }
             Action::Copy(text) => a::copy_to_clipboard(text),
+            Action::Fill(text) => {
+                self.field.setStringValue(&NSString::from_str(text));
+                if let Some(editor) = self.field.currentEditor() {
+                    editor.setSelectedRange(NSRange::new(self.field.stringValue().length(), 0));
+                }
+                self.on_text_changed();
+                return;
+            }
+            Action::TextAction(title) => return self.run_text_action(title),
+            Action::Paste(id) => return self.paste_clip(*id, mods),
             Action::OpenUrl(url) => a::open_url(url),
             Action::Command(id) => match id {
                 CommandId::ReloadIndex => self.reload(),
                 CommandId::OpenConfig => return self.open_config(),
                 CommandId::QuitGlint => NSApplication::sharedApplication(self.mtm).terminate(None),
+                CommandId::ClipboardHistory => return self.enter_clipboard_mode(),
                 CommandId::CheckForUpdates => {
                     // Keep the panel open to show the answer.
                     self.field.setStringValue(ns_string!(""));
@@ -981,11 +1598,11 @@ impl Controller {
                 other => a::run_system_command(*other),
             },
             Action::Open(path) => {
-                if mods.cmd {
+                if mods.alt {
                     a::reveal_in_finder(path);
-                } else if mods.alt && item.kind == Kind::Folder {
+                } else if mods.cmd && item.kind == Kind::Folder {
                     a::open_terminal(&terminal, path, None);
-                } else if mods.alt {
+                } else if mods.cmd {
                     a::open_new_instance(path);
                 } else {
                     a::open(path);
@@ -1046,7 +1663,7 @@ impl Controller {
             if let Some(h) = st.chat.handle.take() {
                 h.cancel();
             }
-            st.chat = Chat { handle: None, session_id: None, cwd, blocks: Vec::new(), started: None };
+            st.chat = Chat { handle: None, session_id: None, cwd, blocks: Vec::new(), started: None, text: None };
         }
         self.enter_claude_mode();
         if !prompt.trim().is_empty() {
@@ -1055,13 +1672,20 @@ impl Controller {
     }
 
     fn ask(&self, prompt: String) {
+        self.ask_shown(prompt.clone(), prompt);
+    }
+
+    /// Ask `prompt`, showing `shown` for it in the transcript.
+    fn ask_shown(&self, prompt: String, shown: String) {
         let (cfg, req) = {
             let st = self.st.borrow();
             if st.chat.busy() {
                 return;
             }
-            let req = claude::Request { prompt: prompt.clone(), session_id: st.chat.session_id.clone(), cwd: st.chat.cwd.clone() };
-            (self.engine.borrow().config.claude.clone(), req)
+            let base = self.engine.borrow().config.claude.clone();
+            let (cfg, extra_args) = if st.chat.text.is_some() { glint_core::textactions::claude_config(&base) } else { (base, Vec::new()) };
+            let req = claude::Request { prompt, session_id: st.chat.session_id.clone(), cwd: st.chat.cwd.clone(), extra_args };
+            (cfg, req)
         };
         let result = claude::ask(&cfg, req, |ev| {
             DispatchQueue::main().exec_async(move || {
@@ -1070,7 +1694,7 @@ impl Controller {
         });
         {
             let mut st = self.st.borrow_mut();
-            st.chat.blocks.push(Block::User(prompt));
+            st.chat.blocks.push(Block::User(shown));
             match result {
                 Ok(handle) => {
                     st.chat.handle = Some(handle);
@@ -1118,6 +1742,12 @@ impl Controller {
                         info.push_str(&format!(" · ${c:.3}"));
                     }
                     chat.blocks.push(Block::Info(info));
+                    if let Some(run) = &chat.text
+                        && !is_error
+                    {
+                        let what = if run.replaces { "↩ replace the selection" } else { "↩ copy" };
+                        chat.blocks.push(Block::Info(format!("{what} · ⌘C copy · or type to refine")));
+                    }
                 }
                 ClaudeEvent::Error(e) => {
                     chat.handle = None;
@@ -1228,16 +1858,43 @@ impl Controller {
         let chars = ev.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
         let mode = self.st.borrow().mode;
         match (ev.keyCode(), mode) {
-            (125, Mode::Search) => self.move_selection(1),
-            (126, Mode::Search) => self.move_selection(-1),
+            (125 | 126, Mode::Search) if self.st.borrow().dict.is_some() => {
+                let clip = self.claude_scroll.contentView();
+                let mut p = clip.bounds().origin;
+                p.y = (p.y + if ev.keyCode() == 125 { 60.0 } else { -60.0 }).max(0.0);
+                let max = (self.claude_text.frame().size.height - clip.bounds().size.height).max(0.0);
+                p.y = p.y.min(max);
+                clip.scrollToPoint(p);
+                self.claude_scroll.reflectScrolledClipView(&clip);
+            }
+            (36 | 76, Mode::Search) if self.st.borrow().dict.is_some() => self.definition_return(),
+            (125, Mode::Search | Mode::Clipboard) => self.move_selection(1),
+            (126, Mode::Search | Mode::Clipboard) => self.move_selection(-1),
+            (36 | 76, Mode::Clipboard) => {
+                if let Some(Item { action: Action::Paste(id), .. }) = self.selected_item() {
+                    self.paste_clip(id, mods);
+                }
+            }
+            (53, Mode::Clipboard) => {
+                if self.field.stringValue().length() > 0 {
+                    self.field.setStringValue(ns_string!(""));
+                    self.on_text_changed();
+                } else {
+                    self.hide();
+                }
+            }
+            (51 | 117, Mode::Clipboard) if mods.cmd => self.delete_clip(),
             (36 | 76, Mode::Search) => {
                 if let Some(item) = self.selected_item() {
                     self.activate(&item, mods);
                 }
             }
             (36 | 76, Mode::Claude) => {
+                let text_done = self.st.borrow().chat.text.is_some() && !self.st.borrow().chat.busy();
                 if mods.cmd {
                     self.continue_in_terminal();
+                } else if text_done && self.field.stringValue().length() == 0 {
+                    self.use_text_result(true);
                 } else {
                     let text = self.field.stringValue().to_string();
                     if !text.trim().is_empty() && !self.st.borrow().chat.busy() {
@@ -1320,8 +1977,30 @@ impl Controller {
 
     fn handle_shortcut(&self, chars: &str, mods: Mods, mode: Mode) -> bool {
         match chars {
-            "n" | "j" if mods.ctrl && mode == Mode::Search => self.move_selection(1),
-            "p" | "k" if mods.ctrl && mode == Mode::Search => self.move_selection(-1),
+            "n" | "j" if mods.ctrl && mode != Mode::Claude => self.move_selection(1),
+            "p" | "k" if mods.ctrl && mode != Mode::Claude => self.move_selection(-1),
+            "p" if mods.cmd && mode == Mode::Clipboard => self.pin_clip(),
+            "c" if mods.cmd && !mods.shift && mode == Mode::Search && self.st.borrow().dict.is_some() && self.field_selection_empty() => {
+                let text = self.st.borrow().dict.as_ref().and_then(|d| d.entries.first().map(|e| e.text.clone()));
+                if let Some(t) = text {
+                    crate::actions::copy_to_clipboard(&t);
+                    self.hide();
+                }
+            }
+            "c" if mods.cmd && !mods.shift && mode == Mode::Clipboard && self.field_selection_empty() => {
+                if let Some(Item { action: Action::Paste(id), .. }) = self.selected_item() {
+                    self.paste_clip(id, Mods { cmd: true, ..Mods::default() });
+                }
+            }
+            "c" if mods.cmd
+                && !mods.shift
+                && mode == Mode::Claude
+                && self.st.borrow().chat.text.is_some()
+                && !self.st.borrow().chat.busy()
+                && self.field_selection_empty() =>
+            {
+                self.use_text_result(false);
+            }
             "n" if mods.cmd && mode == Mode::Claude => {
                 let cwd = self.st.borrow().chat.cwd.clone();
                 self.start_chat(String::new(), cwd);
@@ -1339,7 +2018,7 @@ impl Controller {
             }
             "," if mods.cmd => self.open_config(),
             "w" if mods.cmd => self.hide(),
-            d if mods.cmd && mode == Mode::Search && d.len() == 1 && ('1'..='9').contains(&d.chars().next().unwrap()) => {
+            d if mods.cmd && mode != Mode::Claude && d.len() == 1 && ('1'..='9').contains(&d.chars().next().unwrap()) => {
                 let n = d.parse::<usize>().unwrap() - 1;
                 if let Some(row) = self.results.nth_item(n) {
                     self.activate_row(row, Mods::default());
@@ -1362,10 +2041,11 @@ impl Controller {
         let has_results = !self.st.borrow().rows.is_empty();
         let (body_h, show_list, show_claude) = match mode {
             Mode::Claude => (self.claude_content_height(), false, true),
-            Mode::Search if has_results => {
+            Mode::Search if self.st.borrow().dict.is_some() => (self.claude_content_height(), false, true),
+            Mode::Search | Mode::Clipboard if has_results => {
                 (self.results.content_height().min(self.max_list_height) + 2.0 * pad, true, false)
             }
-            Mode::Search => (0.0, false, false),
+            Mode::Search | Mode::Clipboard => (0.0, false, false),
         };
         let expanded = body_h > 0.0;
         let h = bar + if expanded { 1.0 + body_h + footer } else { 0.0 };
@@ -1432,6 +2112,16 @@ impl Controller {
     fn update_footer(&self) {
         let st = self.st.borrow();
         let (hints, right): (Vec<(&str, &str)>, String) = match st.mode {
+            Mode::Search if st.dict.is_some() => {
+                let d = st.dict.as_ref().unwrap();
+                let hints = if d.entries.is_empty() && !d.suggestions.is_empty() {
+                    vec![("↩", "look up the first suggestion"), ("⇥", "ask claude"), ("esc", "clear")]
+                } else {
+                    vec![("↩", "open in Dictionary"), ("⌘C", "copy"), ("↑↓", "scroll"), ("⇥", "ask claude"), ("esc", "clear")]
+                };
+                let n = d.entries.iter().map(|e| e.dictionary.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+                (hints, if n > 0 { format!("{n} dictionar{}", if n == 1 { "y" } else { "ies" }) } else { String::new() })
+            }
             Mode::Search => {
                 let hints = match self.results.selected().and_then(|r| st.rows.get(r).cloned().flatten()) {
                     Some(item) => hints(&item),
@@ -1444,6 +2134,14 @@ impl Controller {
                     format!("{} files · {} apps", thousands(engine.indexed_files()), engine.app_count())
                 };
                 (hints, right)
+            }
+            Mode::Clipboard => (
+                vec![("↩", "paste"), ("⌘C", "copy"), ("⌘P", "pin"), ("⌘⌫", "delete"), ("esc", "close")],
+                format!("{} copied items", self.clips.borrow().len()),
+            ),
+            Mode::Claude if st.chat.text.is_some() => {
+                let hints = if st.chat.busy() { vec![("⌘.", "stop"), ("esc", "back")] } else { vec![("↩", "use result"), ("⌘C", "copy"), ("esc", "back")] };
+                (hints, format!("{}claude · selected text", if st.chat.busy() { "● working · " } else { "" }))
             }
             Mode::Claude => {
                 let hints = if st.chat.busy() {
@@ -1490,14 +2188,23 @@ fn accessory_label(item: &Item) -> String {
         Kind::Command => "Command".into(),
         Kind::Calculator => "Copy".into(),
         Kind::Claude => "⇥".into(),
+        Kind::Web => "Web".into(),
+        Kind::TextAction => "Claude".into(),
+        Kind::Clip => String::new(),
+        Kind::Dictionary => "Define".into(),
     }
 }
 
 fn hints(item: &Item) -> Vec<(&'static str, &'static str)> {
     match item.kind {
-        Kind::Application => vec![("↩", "open"), ("⌥↩", "new instance"), ("⌘↩", "reveal"), ("⇥", "ask claude")],
-        Kind::Folder => vec![("↩", "open"), ("⌥↩", "terminal here"), ("⌘↩", "reveal"), ("⇥", "ask claude here")],
-        Kind::File => vec![("↩", "open"), ("⌥↩", "new instance"), ("⌘↩", "reveal"), ("⇧⌘C", "copy path")],
+        Kind::Application => vec![("↩", "open"), ("⌘↩", "new instance"), ("⌥↩", "reveal"), ("⇥", "ask claude")],
+        Kind::Folder => vec![("↩", "open"), ("⌘↩", "terminal here"), ("⌥↩", "reveal"), ("⇥", "ask claude here")],
+        Kind::File => vec![("↩", "open"), ("⌘↩", "new instance"), ("⌥↩", "reveal"), ("⇧⌘C", "copy path")],
+        Kind::Web if matches!(item.action, Action::Fill(_)) => vec![("↩", "then type your search")],
+        Kind::Web => vec![("↩", "search the web")],
+        Kind::TextAction => vec![("↩", "run on the selected text")],
+        Kind::Clip => vec![("↩", "paste"), ("⌘C", "copy")],
+        Kind::Dictionary => vec![("↩", "full entry"), ("⇥", "ask claude")],
         Kind::Calculator => vec![("↩", "copy result")],
         Kind::Setting | Kind::Command => vec![("↩", "run")],
         Kind::Claude => vec![("↩", "ask claude code"), ("⇥", "ask claude code")],

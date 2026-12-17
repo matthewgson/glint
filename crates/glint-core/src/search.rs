@@ -55,6 +55,9 @@ impl Results {
 
 pub struct Engine {
     pub config: Config,
+    /// Search shortcuts and Claude text actions (built-ins + config).
+    pub shortcuts: Vec<crate::shortcuts::Shortcut>,
+    pub text_actions: Vec<crate::textactions::TextAction>,
     apps: Vec<App>,
     frecency: Frecency,
     files: FileIndex,
@@ -86,6 +89,8 @@ impl Engine {
     /// arrived; the owner should then call [`Engine::refresh_files`].
     pub fn new(config: Config, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
         let mut engine = Self {
+            shortcuts: crate::shortcuts::resolve(&config.shortcuts),
+            text_actions: crate::textactions::resolve(&config.text_actions),
             apps: Vec::new(),
             frecency: Frecency::load(paths::data_dir().join("frecency.tsv")),
             files: FileIndex::new(notify),
@@ -286,13 +291,40 @@ impl Engine {
             });
         }
 
+        // `gs asset pricing`: a web search, first (the query is clearly not a name).
+        if let Some((s, rest)) = crate::shortcuts::parse(q, &self.shortcuts) {
+            let url = s.url_for(rest);
+            self.sync_sections.insert(0, Section {
+                title: Kind::Web.section_title(),
+                items: vec![Item {
+                    kind: Kind::Web,
+                    title: format!("Search {} for “{rest}”", s.name),
+                    subtitle: format!("{} {}", s.keyword, url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("")),
+                    action: Action::OpenUrl(url),
+                    icon_path: None,
+                    symbol: Some("globe"),
+                    score: u32::MAX - 1,
+                    highlights: Vec::new(),
+                }],
+            });
+            self.files.set_query("");
+            return self.assemble();
+        }
+
         let (apps, commands) = if self.folders_only {
             (Vec::new(), Vec::new())
         } else {
             (self.match_apps(&pattern, &q_lower), self.match_commands(&pattern, &q_lower))
         };
         let folders = self.match_folders(&pattern);
+        let (web, text) = if self.folders_only {
+            (Vec::new(), Vec::new())
+        } else {
+            (self.match_shortcuts(&pattern, &q_lower), self.match_text_actions(&pattern, &q_lower, None))
+        };
         for (title, items) in [
+            (Kind::Web.section_title(), web),
+            (Kind::TextAction.section_title(), text),
             (Kind::Application.section_title(), apps),
             (Kind::Command.section_title(), commands),
             (Kind::Folder.section_title(), folders),
@@ -407,6 +439,98 @@ impl Engine {
                 highlights: Vec::new(),
             })
             .collect()
+    }
+
+    /// Typing a shortcut's keyword (`gs`) or name (`scholar`) offers it: ↩
+    /// fills in `gs ` to type the query after.
+    fn match_shortcuts(&mut self, pattern: &Pattern, q_lower: &str) -> Vec<Item> {
+        let mut hits = Vec::new();
+        for s in &self.shortcuts {
+            let title = format!("Search {}", s.name);
+            let score = if s.keyword == q_lower {
+                Some(140)
+            } else {
+                pattern.score(Utf32Str::new(&title, &mut self.buf), &mut self.name_matcher).filter(|_| q_lower.len() >= 3)
+            };
+            if let Some(score) = score {
+                hits.push(Item {
+                    kind: Kind::Web,
+                    title,
+                    subtitle: format!("type “{} ” then your search", s.keyword),
+                    action: Action::Fill(format!("{} ", s.keyword)),
+                    icon_path: None,
+                    symbol: Some("globe"),
+                    score: score + self.boosts.get(&format!("fill:{} ", s.keyword)).copied().unwrap_or(0),
+                    highlights: Vec::new(),
+                });
+            }
+        }
+        hits.sort_by_key(|i| std::cmp::Reverse(i.score));
+        hits.truncate(3);
+        hits
+    }
+
+    /// Claude actions on selected text matching the query; with `selection`
+    /// (and an empty query) all of them, for the text you just selected.
+    pub fn match_text_actions(&mut self, pattern: &Pattern, q_lower: &str, selection: Option<&str>) -> Vec<Item> {
+        let mut hits = Vec::new();
+        let subtitle = match selection {
+            Some(t) => {
+                let one: String = t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+                format!("Claude · “{one}{}”", if t.chars().count() > 60 { "…" } else { "" })
+            }
+            None => "Claude · on the selected text".into(),
+        };
+        for a in &self.text_actions {
+            let score = if q_lower.is_empty() {
+                Some(1)
+            } else {
+                let t = pattern.score(Utf32Str::new(&a.title, &mut self.buf), &mut self.name_matcher).map(|s| {
+                    let nb = name_bonus(&a.title, q_lower);
+                    (s + nb).saturating_sub(extra_len(&a.title, q_lower))
+                });
+                let k = a.keywords.split(' ').any(|w| w.starts_with(q_lower) && q_lower.len() >= 3).then_some(16 * q_lower.len() as u32 + 60);
+                t.max(k)
+            };
+            if let Some(score) = score {
+                let key = format!("text:{}", a.title);
+                hits.push(Item {
+                    kind: Kind::TextAction,
+                    title: a.title.clone(),
+                    subtitle: subtitle.clone(),
+                    action: Action::TextAction(a.title.clone()),
+                    icon_path: None,
+                    symbol: Some(if a.replaces { "wand.and.stars" } else { "text.magnifyingglass" }),
+                    score: score + self.boosts.get(&key).copied().unwrap_or(0),
+                    highlights: Vec::new(),
+                });
+            }
+        }
+        if !q_lower.is_empty() {
+            hits.sort_by_key(|i| std::cmp::Reverse(i.score));
+            hits.truncate(4);
+        }
+        hits
+    }
+
+    /// What to list when Glint opens with text selected in the app you came
+    /// from: the Claude actions for it.
+    pub fn selection_results(&mut self, selection: &str) -> Results {
+        let pattern = Pattern::parse("", CaseMatching::Ignore, Normalization::Smart);
+        let mut items = self.match_text_actions(&pattern, "", Some(selection));
+        // Only the first row repeats the text.
+        for item in items.iter_mut().skip(1) {
+            item.subtitle = "Claude".into();
+        }
+        let mut sections = vec![Section { title: Kind::TextAction.section_title(), items }];
+        // One word selected: its definition first (local and instant).
+        let word = selection.trim();
+        if crate::dictionary::looks_like_word(word)
+            && let Some(item) = crate::dictionary::summary_item(word, &crate::dictionary::lookup(word, 1))
+        {
+            sections.insert(0, Section { title: Kind::Dictionary.section_title(), items: vec![item] });
+        }
+        Results { query: String::new(), sections }
     }
 
     fn match_commands(&mut self, pattern: &Pattern, q_lower: &str) -> Vec<Item> {

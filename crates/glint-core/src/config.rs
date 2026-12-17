@@ -1,6 +1,7 @@
 //! `~/.config/glint/config.toml`. Every field has a default, so an empty or
 //! partial file is fine; unknown keys are ignored.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -18,6 +19,57 @@ pub struct Config {
     pub claude: ClaudeConfig,
     pub appearance: AppearanceConfig,
     pub update: UpdateConfig,
+    pub clipboard: ClipboardConfig,
+    pub dictionary: DictionaryConfig,
+    /// Extra search shortcuts (`keyword = "https://…{query}"`), see `shortcuts.rs`.
+    pub shortcuts: BTreeMap<String, crate::shortcuts::ShortcutConfig>,
+    /// Extra Claude actions on selected text, see `textactions.rs`.
+    pub text_actions: Vec<crate::textactions::TextAction>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct DictionaryConfig {
+    /// Offer a definition when the query is a single word.
+    pub inline: bool,
+}
+
+impl Default for DictionaryConfig {
+    fn default() -> Self {
+        Self { inline: true }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    /// Keep a history of what you copy (text, files, images).
+    pub enabled: bool,
+    /// Shortcut that opens the history directly ("" for none).
+    pub hotkey: String,
+    pub max_items: usize,
+    pub keep_days: u64,
+    /// Apps (bundle ids) whose copies are never recorded. Password managers
+    /// that mark copies as concealed are skipped anyway.
+    pub ignore_apps: Vec<String>,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: "ctrl+cmd+v".into(),
+            max_items: 500,
+            keep_days: 30,
+            ignore_apps: vec![
+                "com.1password.1password".into(),
+                "com.agilebits.onepassword7".into(),
+                "com.bitwarden.desktop".into(),
+                "com.apple.keychainaccess".into(),
+                "com.apple.Passwords".into(),
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -72,6 +124,8 @@ pub struct ClaudeConfig {
     pub append_system_prompt: String,
     /// Terminal used by "Continue in Terminal": auto, Terminal, iTerm, Ghostty, WezTerm, kitty, Alacritty.
     pub terminal: String,
+    /// Model for actions on selected text. Empty = `model`.
+    pub text_model: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -104,6 +158,10 @@ impl Default for Config {
             claude: ClaudeConfig::default(),
             appearance: AppearanceConfig::default(),
             update: UpdateConfig::default(),
+            clipboard: ClipboardConfig::default(),
+            dictionary: DictionaryConfig::default(),
+            shortcuts: BTreeMap::new(),
+            text_actions: Vec::new(),
         }
     }
 }
@@ -143,6 +201,7 @@ impl Default for ClaudeConfig {
                 Use Markdown sparingly."
                 .into(),
             terminal: "auto".into(),
+            text_model: "sonnet".into(),
         }
     }
 }
@@ -233,6 +292,7 @@ cwd = "~"
 permission_mode = ""   # e.g. "acceptEdits" or "plan"
 allowed_tools = []     # e.g. ["Read", "Grep", "Glob", "WebSearch"]
 terminal = "auto"      # auto, Terminal, iTerm, Ghostty, WezTerm, kitty, Alacritty
+text_model = "sonnet"  # model for actions on selected text ("" = model above)
 
 [appearance]
 style = "terminal"     # "terminal" (monospace, your terminal's colors) or "glass" (native Liquid Glass)
@@ -246,6 +306,32 @@ liquid_glass = true    # glass style only
 
 [update]
 auto = true            # check GitHub twice a day; Homebrew installs upgrade themselves
+
+[clipboard]
+enabled = true         # searchable history of what you copy ("clip" in the panel)
+hotkey = "ctrl+cmd+v"  # opens the history directly; "" for none
+max_items = 500
+keep_days = 30         # pinned entries are kept forever
+# ignore_apps = ["com.1password.1password"]   # never record copies from these
+
+# The Mac's dictionaries, offline: "define liquidity" (or def, dict, 사전)
+# shows every dictionary enabled in Dictionary.app (thesaurus, 영한, …).
+[dictionary]
+inline = true          # also offer a definition when you type a single word
+
+# Search shortcuts: "gs asset pricing" searches Google Scholar. Built in:
+# g (Google), gs (Scholar), gh (GitHub), yt, w (Wikipedia), ddg, gm (Maps), tr (Translate).
+[shortcuts]
+# ssrn = { name = "SSRN", url = "https://papers.ssrn.com/sol3/results.cfm?txtKey_Words={query}" }
+# g = "https://kagi.com/search?q={query}"    # override a built-in; "" removes one
+
+# Claude actions on selected text (select text anywhere, open Glint, pick one).
+# Built in: fix grammar, improve writing, more professional/friendlier,
+# shorter/longer, translate to English, summarize, explain.
+# [[text_actions]]
+# title = "Translate to Korean"
+# instruction = "Translate the text into natural Korean."
+# keywords = "korean 한국어"
 "#;
 
 #[cfg(test)]

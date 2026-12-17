@@ -13,6 +13,14 @@ pub enum Kind {
     Folder,
     File,
     Claude,
+    /// A search shortcut (`gs …` → Google Scholar).
+    Web,
+    /// A Claude action on the selected text.
+    TextAction,
+    /// A clipboard history entry.
+    Clip,
+    /// A word in the Mac's dictionaries.
+    Dictionary,
 }
 
 impl Kind {
@@ -24,6 +32,10 @@ impl Kind {
             Kind::Folder => "Folders",
             Kind::File => "Files",
             Kind::Claude => "Claude Code",
+            Kind::Web => "Web Search",
+            Kind::TextAction => "Selected Text",
+            Kind::Clip => "Clipboard History",
+            Kind::Dictionary => "Dictionary",
         }
     }
 }
@@ -41,6 +53,12 @@ pub enum Action {
     Command(CommandId),
     /// Switch to the Claude Code pane with this prompt.
     AskClaude(String),
+    /// Run the Claude text action with this title on the selected text.
+    TextAction(String),
+    /// Paste (or copy) the clipboard history entry with this id.
+    Paste(u64),
+    /// Replace the search text (a shortcut keyword: `gs ` then the query).
+    Fill(String),
 }
 
 /// One row in the results list.
@@ -77,7 +95,9 @@ impl Item {
             Action::Open(p) => Some(p.to_string_lossy().into_owned()),
             Action::OpenUrl(u) => Some(format!("url:{u}")),
             Action::Command(id) => Some(format!("cmd:{id:?}")),
-            Action::Copy(_) | Action::AskClaude(_) => None,
+            Action::TextAction(t) => Some(format!("text:{t}")),
+            Action::Fill(t) => Some(format!("fill:{t}")),
+            Action::Copy(_) | Action::AskClaude(_) | Action::Paste(_) => None,
         }
     }
 }

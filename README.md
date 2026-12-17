@@ -21,8 +21,20 @@ Find apps, files, folders, settings and commands as you type — and ask
   the top hit for `t` from then on — zoxide-style frecency for every app,
   file, folder, command and setting, seeded from macOS's own app usage and
   your zoxide database.
-- **New instance of any app.** <kbd>⌥↩</kbd> launches a fresh instance even if
+- **New instance of any app.** <kbd>⌘↩</kbd> launches a fresh instance even if
   the app is already running (Spotlight can't; Raycast needs an extension).
+- **Claude on selected text.** Select text in any app and open Glint: fix
+  grammar, improve, rephrase, shorten, translate, summarize, explain; ↩
+  pastes the result over the selection. Add your own actions in the config.
+- **A real dictionary, offline.** `define liquidity` shows every dictionary
+  you've enabled in Dictionary.app — the Oxford dictionary and thesaurus,
+  bilingual ones such as English–Korean — formatted; typing a single word
+  offers its meaning inline.
+- **Clipboard history.** <kbd>⌃⌘V</kbd> (or "clip"): everything you copied —
+  text, files, images — searchable, pinnable; ↩ pastes. Password-manager
+  copies are never recorded.
+- **Search shortcuts.** `gs asset pricing` searches Google Scholar; `g`,
+  `gh`, `yt`, `w`, `gm`, `tr` and your own in the config.
 
 ## Benchmarks
 
@@ -86,8 +98,8 @@ History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 | Key | Search mode | Claude mode |
 |---|---|---|
 | <kbd>↩</kbd> | Open | Send / follow up |
-| <kbd>⌥↩</kbd> | **New instance** (apps, documents) · terminal here (folders) | |
-| <kbd>⌘↩</kbd> | Reveal in Finder | Continue in terminal (`claude --resume`) |
+| <kbd>⌘↩</kbd> | **New instance** (apps, documents) · terminal here (folders) | Continue in terminal (`claude --resume`) |
+| <kbd>⌥↩</kbd> | Reveal in Finder | |
 | <kbd>⇥</kbd> | Ask Claude (with a folder selected: ask *in that folder*) | |
 | <kbd>↑↓</kbd> <kbd>⌃N/⌃P</kbd> <kbd>⌃J/⌃K</kbd> | Move | |
 | <kbd>⌘1…9</kbd> | Open the nth result | |
@@ -96,6 +108,17 @@ History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 | <kbd>⌘.</kbd> | | Stop |
 | <kbd>esc</kbd> | Clear, then hide | Back to search |
 | <kbd>⌘,</kbd> | Open config | Open config |
+
+**Clipboard history** (<kbd>⌃⌘V</kbd>): <kbd>↩</kbd> paste · <kbd>⌘C</kbd> copy
+only · <kbd>⌘P</kbd> pin · <kbd>⌘⌫</kbd> delete. **Text actions**: when Claude
+is done, <kbd>↩</kbd> on an empty field replaces your selection with the
+result, <kbd>⌘C</kbd> copies it, typing refines it. **Dictionary**
+(`define …`): <kbd>↩</kbd> open in Dictionary.app · <kbd>⌘C</kbd> copy ·
+<kbd>↑↓</kbd> scroll · <kbd>⇥</kbd> ask Claude about the word.
+
+Pasting into other apps and reading their selection need the Accessibility
+permission (System Settings › Privacy & Security › Accessibility); Glint asks
+the first time. Without it, Glint copies and you press <kbd>⌘V</kbd>.
 
 ## Install
 

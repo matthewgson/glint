@@ -5,9 +5,11 @@
 //!   setup          make Glint the ⌘Space launcher (see `setup.rs`).
 
 mod actions;
+mod clipwatch;
 mod controller;
 mod delegate;
 mod hotkey;
+mod system;
 mod markdown;
 mod setup_cli;
 mod style;

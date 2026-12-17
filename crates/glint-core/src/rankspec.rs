@@ -63,7 +63,10 @@ fn kind(s: &str) -> Result<Kind, String> {
         "setting" => Kind::Setting,
         "calc" => Kind::Calculator,
         "claude" => Kind::Claude,
-        _ => return Err(format!("unknown kind {s:?} (app, file, folder, cmd, setting, calc, claude)")),
+        "web" => Kind::Web,
+        "text" => Kind::TextAction,
+        "dict" => Kind::Dictionary,
+        _ => return Err(format!("unknown kind {s:?} (app, file, folder, cmd, setting, calc, claude, web, text)")),
     })
 }
 
@@ -76,6 +79,10 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Setting => "setting",
         Kind::Calculator => "calc",
         Kind::Claude => "claude",
+        Kind::Web => "web",
+        Kind::TextAction => "text",
+        Kind::Clip => "clip",
+        Kind::Dictionary => "dict",
     }
 }
 

@@ -390,3 +390,29 @@ readme => file:README.md@webapp
 res => folder:research
 @visit Documents/Resume 2026.pdf x10
 resume => file:Resume 2026.pdf
+
+# ---------------------------------------------------------------- search shortcuts
+@forget
+gs asset pricing => web:Search Google Scholar for “asset pricing”
+g rust traits => web:Search Google for “rust traits”
+yt lofi beats => web:Search YouTube for “lofi beats”
+# a bare keyword stays a normal search, but offers the shortcut
+gs => top3 web:Search Google Scholar
+scholar => web:Search Google Scholar
+# names that merely start like a keyword are untouched
+safari => app:Safari
+gh => not web:Search GitHub for
+terminal => app:Terminal
+w-2 => file:W-2 Employer.pdf
+# an unknown keyword is an ordinary search
+resume 2026 => file:Resume 2026.pdf
+
+# ---------------------------------------------------------------- claude text actions
+grammar => text:Fix Spelling and Grammar
+fix spelling => text:Fix Spelling and Grammar
+translate => top3 text:Translate to English
+summarize => text:Summarize
+professional => text:Make More Professional
+# they never crowd out apps and files
+mail => app:Mail
+notes => not text:Make Shorter

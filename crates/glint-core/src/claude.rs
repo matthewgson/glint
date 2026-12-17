@@ -36,6 +36,8 @@ pub struct Request {
     /// Resume this session (follow-up question).
     pub session_id: Option<String>,
     pub cwd: PathBuf,
+    /// More command-line arguments for `claude`.
+    pub extra_args: Vec<String>,
 }
 
 /// A running `claude` process. Dropping it does not kill it; call [`Handle::cancel`].
@@ -127,6 +129,7 @@ pub fn ask(
     if !cfg.append_system_prompt.is_empty() {
         cmd.args(["--append-system-prompt", &cfg.append_system_prompt]);
     }
+    cmd.args(&req.extra_args);
     cmd.current_dir(&req.cwd)
         .env("PATH", login_path())
         .stdin(Stdio::null())
