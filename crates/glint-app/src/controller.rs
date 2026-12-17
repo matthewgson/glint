@@ -149,6 +149,11 @@ pub struct Controller {
     width: f64,
     max_list_height: f64,
     hiding: Cell<bool>,
+    /// How far to move the placeholder so it sits where typed text does
+    /// (see `placeholder_shift`); measured once.
+    placeholder_shift: Cell<Option<f64>>,
+    /// A newer version is installed: restart into it once the panel hides.
+    restart_pending: Cell<bool>,
     /// The user moved the selection by hand since the last keystroke; async
     /// file results then keep it instead of jumping back to the top hit.
     user_moved: Cell<bool>,
@@ -199,6 +204,17 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
 
     if let Ok(script) = std::env::var("GLINT_DEMO") {
         run_demo(script);
+    }
+
+    // Auto-update (not for sandboxed or debug runs).
+    if controller.engine.borrow().config.update.auto && !passive_debug() && std::env::var_os("GLINT_HOME").is_none() {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(90));
+            loop {
+                check_for_update(false);
+                std::thread::sleep(std::time::Duration::from_secs(glint_core::update::CHECK_EVERY));
+            }
+        });
     }
 
     if first_run && !passive_debug() && std::env::var_os("GLINT_NO_HOTKEY").is_none() && hotkey_spec != glint_core::setup::HOTKEY {
@@ -260,6 +276,58 @@ impl Controller {
             }
         }
     }
+}
+
+/// Check (and with Homebrew, install) an update; report on the main thread.
+/// Blocking: run on a background thread.
+fn check_for_update(manual: bool) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let log = paths::data_dir().join("update.log");
+    let result = glint_core::update::check_and_install(&exe, true, &log);
+    DispatchQueue::main().exec_async(move || {
+        with(|c| c.update_result(result, manual));
+    });
+}
+
+/// The search field's height for `font`.
+fn search_field_height(font: &objc2_app_kit::NSFont) -> f64 {
+    objc2_app_kit::NSLayoutManager::new().defaultLineHeightForFont(font).ceil() + 4.0
+}
+
+/// AppKit draws the placeholder of a `usesSingleLineMode` text field higher
+/// than the text you type into it (about 5 pt with Menlo or a Nerd Font,
+/// focused or not); typed text sits at the reported first baseline. Render a
+/// placeholder "H" off-screen in an identically configured field, find where
+/// its ink lands, and return the baseline offset (points; negative = down)
+/// that puts it where typed text goes. 0 if it can't be measured.
+fn placeholder_shift(mtm: MainThreadMarker, font: &objc2_app_kit::NSFont) -> f64 {
+    let h = search_field_height(font);
+    let field = NSTextField::new(mtm);
+    field.setBezeled(false);
+    field.setBordered(false);
+    field.setDrawsBackground(false);
+    field.setFont(Some(font));
+    if let Some(cell) = field.cell() {
+        cell.setScrollable(true);
+        cell.setWraps(false);
+        cell.setUsesSingleLineMode(true);
+    }
+    field.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(4.0 * h, h)));
+    let attrs = style::attrs(font, &NSColor::blackColor(), None);
+    field.setPlaceholderAttributedString(Some(&style::attributed("H", &attrs)));
+    let bounds = field.bounds();
+    let Some(rep) = field.bitmapImageRepForCachingDisplayInRect(bounds) else { return 0.0 };
+    field.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    let (pw, ph) = (rep.pixelsWide(), rep.pixelsHigh());
+    let ink = |y: isize| (0..pw).any(|x| rep.colorAtX_y(x, y).is_some_and(|c| c.alphaComponent() > 0.5));
+    let rows: Vec<isize> = (0..ph).filter(|&y| ink(y)).collect();
+    let (Some(&top), Some(&bottom)) = (rows.first(), rows.last()) else { return 0.0 };
+    let scale = ph as f64 / h;
+    let drawn_mid = (top + bottom + 1) as f64 / 2.0 / scale;
+    // Where typed text's capitals are centred (the field editor follows the
+    // reported first baseline).
+    let typed_mid = field.firstBaselineOffsetFromTop() - font.capHeight() / 2.0;
+    drawn_mid - typed_mid
 }
 
 /// `GLINT_DEMO=<file>` plays a script against the (unfocused) panel, for
@@ -559,6 +627,8 @@ impl Controller {
             width,
             max_list_height: row_block,
             hiding: Cell::new(false),
+            placeholder_shift: Cell::new(None),
+            restart_pending: Cell::new(false),
             user_moved: Cell::new(false),
             _delegate: delegate.retain(),
             _hotkey: RefCell::new(None),
@@ -609,11 +679,17 @@ impl Controller {
     fn set_placeholder(&self, text: &str) {
         let ui = style::ui();
         let color = if ui.terminal { ui.faint.clone() } else { NSColor::placeholderTextColor() };
-        let attrs = style::attrs(
-            &ui.search_font(),
-            &color,
-            Some(NSLineBreakMode::ByTruncatingTail),
-        );
+        let font = ui.search_font();
+        let shift = match self.placeholder_shift.get() {
+            Some(s) => s,
+            None => {
+                let s = placeholder_shift(self.mtm, &font);
+                debug!("placeholder shift {s:.2} pt");
+                self.placeholder_shift.set(Some(s));
+                s
+            }
+        };
+        let attrs = style::attrs_shifted(&font, &color, Some(NSLineBreakMode::ByTruncatingTail), shift);
         self.field.setPlaceholderAttributedString(Some(&style::attributed(text, &attrs)));
     }
 
@@ -685,6 +761,46 @@ impl Controller {
         }
         self.engine.borrow_mut().save();
         self.hiding.set(false);
+        if self.restart_pending.get() {
+            self.restart_into_update();
+        }
+    }
+
+    /// Show what an update check found (`manual`: from the command, so say
+    /// so even when there is nothing new).
+    fn update_result(&self, result: Result<glint_core::update::Outcome, String>, manual: bool) {
+        use glint_core::update::{Install, Outcome, install_kind};
+        let note = match result {
+            Ok(Outcome::Installed(v)) => {
+                if self.panel.isVisible() {
+                    self.restart_pending.set(true);
+                    Some(format!("Glint {v} installed — it restarts when you close this panel"))
+                } else {
+                    self.restart_into_update();
+                    None
+                }
+            }
+            Ok(Outcome::Available(v)) => Some(match std::env::current_exe().map(|e| install_kind(&e)) {
+                Ok(Install::Homebrew(_)) => format!("Glint {v} is out; Homebrew doesn't have it yet, trying again later"),
+                _ => format!("Glint {v} is out: git pull && scripts/bundle.sh --install"),
+            }),
+            Ok(Outcome::UpToDate(v)) => manual.then(|| format!("Glint {v} is up to date")),
+            Err(e) => {
+                debug!("update check: {e}");
+                manual.then(|| format!("⚠︎ Update check failed: {e}"))
+            }
+        };
+        if let Some(n) = note {
+            self.set_placeholder(&n);
+        }
+    }
+
+    fn restart_into_update(&self) {
+        self.save();
+        let exe = std::env::current_exe().unwrap_or_default();
+        if glint_core::update::relaunch(&exe) {
+            NSApplication::sharedApplication(self.mtm).terminate(None);
+        }
     }
 
     pub fn save(&self) {
@@ -850,6 +966,14 @@ impl Controller {
                 CommandId::ReloadIndex => self.reload(),
                 CommandId::OpenConfig => return self.open_config(),
                 CommandId::QuitGlint => NSApplication::sharedApplication(self.mtm).terminate(None),
+                CommandId::CheckForUpdates => {
+                    // Keep the panel open to show the answer.
+                    self.field.setStringValue(ns_string!(""));
+                    self.on_text_changed();
+                    self.set_placeholder("Checking for updates…");
+                    std::thread::spawn(|| check_for_update(true));
+                    return;
+                }
                 CommandId::OpenClaudeInTerminal => {
                     let cwd = self.st.borrow().chat.cwd.clone();
                     a::open_terminal(&terminal, &cwd, Some("claude"));
@@ -1254,11 +1378,22 @@ impl Controller {
         let r = |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
         self.content.setFrame(r(0.0, 0.0, w, h));
         self.search_icon.setFrame(r(20.0, (bar - 24.0) / 2.0, 24.0, 24.0));
-        let field_h = ui.search_font().boundingRectForFont().size.height.ceil() + 2.0;
+        // Centre what the eye centres on: the capital letters, not the font's
+        // bounding box (which Nerd Fonts inflate with tall icon glyphs).
         let prompt_w = if ui.terminal { 28.0 } else { 0.0 };
-        self.prompt.setFrame(r(18.0, (bar - field_h) / 2.0, prompt_w, field_h));
         let fx = if ui.terminal { 18.0 + prompt_w + 4.0 } else { 54.0 };
-        self.field.setFrame(r(fx, (bar - field_h) / 2.0, w - fx - 20.0, field_h));
+        let font = ui.search_font();
+        let field_h = search_field_height(&font);
+        self.prompt.setFrame(r(18.0, 0.0, prompt_w, field_h));
+        self.field.setFrame(r(fx, 0.0, w - fx - 20.0, field_h));
+        // Then move both so the middle of the capital letters sits on the
+        // bar's centre line. Ask AppKit where it draws the baseline: fonts
+        // disagree with their own metrics (Nerd Fonts by several points).
+        let baseline = bar / 2.0 + font.capHeight() / 2.0;
+        for view in [&*self.field, &*self.prompt] {
+            let y = (baseline - view.firstBaselineOffsetFromTop()).round();
+            view.setFrameOrigin(NSPoint::new(view.frame().origin.x, y));
+        }
         self.divider.setHidden(!expanded);
         self.divider.setFrame(r(0.0, bar, w, 1.0));
         self.results.setHidden(!show_list);

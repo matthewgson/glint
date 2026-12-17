@@ -92,6 +92,44 @@ pub fn run(args: Vec<String>) -> i32 {
     0
 }
 
+/// `glint update [--check]`: install the latest release (Homebrew) and
+/// restart a running Glint into it.
+pub fn update(args: Vec<String>) -> i32 {
+    use glint_core::update::{self, Install, Outcome};
+    let check_only = args.iter().any(|a| a == "--check");
+    let exe = std::env::current_exe().unwrap_or_default();
+    println!("Glint {} — checking GitHub for a newer release…", update::current_version());
+    let log = glint_core::paths::data_dir().join("update.log");
+    match update::check_and_install(&exe, !check_only, &log) {
+        Ok(Outcome::UpToDate(v)) => println!("✓ Up to date ({v})."),
+        Ok(Outcome::Available(v)) => match update::install_kind(&exe) {
+            Install::Homebrew(_) if check_only => println!("Glint {v} is available: run `glint update`."),
+            Install::Homebrew(_) => println!("Glint {v} is released but not in the Homebrew tap yet; try again in a few minutes."),
+            Install::Other => println!("Glint {v} is available. Update your checkout: git pull && scripts/bundle.sh --install"),
+        },
+        Ok(Outcome::Installed(v)) => {
+            println!("✓ Installed Glint {v}.");
+            restart_running();
+        }
+        Err(e) => return fail(&e),
+    }
+    0
+}
+
+/// Restart a running Glint so it runs the newly installed version.
+fn restart_running() {
+    let domain = format!("gui/{}", unsafe { libc_getuid() });
+    let agent = format!("{domain}/{AGENT_LABEL}");
+    let under_launchd = Command::new("/bin/launchctl").args(["print", &agent]).output().is_ok_and(|o| o.status.success());
+    if under_launchd {
+        let _ = Command::new("/bin/launchctl").args(["kickstart", "-k", &agent]).status();
+        println!("✓ Restarted Glint.");
+    } else if let Some(pid) = setup::running_glint() {
+        stop(pid);
+        println!("Stopped the running Glint; open it again to use the new version.");
+    }
+}
+
 fn print_report(r: &setup::Report) {
     for l in &r.lines {
         println!("✓ {l}");

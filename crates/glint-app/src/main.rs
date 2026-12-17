@@ -1,6 +1,6 @@
 //! Glint — a fast, native macOS launcher.
 //!
-//! Usage: `glint [--background]`, `glint setup [--undo] [--yes]`
+//! Usage: `glint [--background]`, `glint setup [--undo] [--yes]`, `glint update [--check]`
 //!   --background   start hidden (for login items); press the hotkey to show.
 //!   setup          make Glint the ⌘Space launcher (see `setup.rs`).
 
@@ -23,8 +23,10 @@ fn main() {
         return;
     }
 
-    if std::env::args().nth(1).as_deref() == Some("setup") {
-        std::process::exit(setup_cli::run(std::env::args().skip(2).collect()));
+    match std::env::args().nth(1).as_deref() {
+        Some("setup") => std::process::exit(setup_cli::run(std::env::args().skip(2).collect())),
+        Some("update") => std::process::exit(setup_cli::update(std::env::args().skip(2).collect())),
+        _ => {}
     }
 
     // One Glint at a time: a second launch just exits. The lock file holds

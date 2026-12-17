@@ -27,19 +27,12 @@ GLINT_DEBUG=1 GLINT_DEBUG_PIN=1 GLINT_DEBUG_QUERY="saf" target/debug/glint
 
 ## Releasing (Homebrew)
 
-The formula lives in github.com/matthewgson/homebrew-tap (`Formula/glint.rb`); it
-builds with `scripts/bundle.sh`. For a new version:
-
-1. Bump `version` in `Cargo.toml`, commit, tag `vX.Y.Z`, push the tag, `gh release create vX.Y.Z`.
-2. In the tap: set `url` to the new tag tarball and `sha256` to
-   `curl -sL <url> | shasum -a 256`; remove the old `bottle do` block.
-3. Bottle (Apple silicon): `brew install --build-bottle matthewgson/tap/glint`,
-   `brew bottle --json --root-url=https://github.com/matthewgson/homebrew-tap/releases/download/glint-X.Y.Z matthewgson/tap/glint`,
-   upload the bottle renamed to the JSON's `filename` with
-   `gh release create glint-X.Y.Z -R matthewgson/homebrew-tap`, then
-   `brew bottle --merge --write --no-commit <json>` in the tap, commit, push.
-4. Check as a user would: `brew uninstall glint; brew untap matthewgson/tap; brew install matthewgson/tap/glint`
-   (pours in seconds, no `rust` installed). Run brew from `~`: untapping deletes the tap folder.
+`scripts/release.sh X.Y.Z` does everything: bumps the version, tests, tags,
+creates the GitHub release, points the tap's formula (github.com/matthewgson/homebrew-tap)
+at the new tarball, builds and uploads an Apple-silicon bottle, removes the
+build tools it installed, and reinstalls + restarts Glint. Run it from a clean
+tree. Installed copies then update themselves (`update.rs`: GitHub check
+twice a day, `brew upgrade`, restart when the panel hides) or via `glint update`.
 
 Test `glint setup` only under `GLINT_HOME=<scratch>`: it then uses a scratch
 shortcuts file and doesn't touch launchd. Without it, it changes the real

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Release Glint X.Y.Z: GitHub release + Homebrew tap + Apple-silicon bottle.
+#   scripts/release.sh 0.1.1
+# Installed copies pick it up on their own (`[update] auto`), or with `glint update`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+V=${1:-}
+die() { echo "release: $*" >&2; exit 1; }
+[[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: scripts/release.sh X.Y.Z"
+git diff --quiet && git diff --cached --quiet || die "commit or stash your changes first"
+git rev-parse -q --verify "refs/tags/v$V" >/dev/null && die "tag v$V already exists"
+command -v gh >/dev/null || die "needs the GitHub CLI (gh)"
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1
+REPO=matthewgson/glint TAP_REPO=matthewgson/homebrew-tap FORMULA=matthewgson/tap/glint
+
+echo "==> 1/4 Version $V: test, commit, tag, GitHub release"
+perl -0pi -e "s/^version = \"[^\"]*\"/version = \"$V\"/m" Cargo.toml   # first one: [workspace.package]
+grep -q "^version = \"$V\"" Cargo.toml || die "could not set the version in Cargo.toml"
+cargo test --workspace -q
+cargo build --release -q
+git commit -qam "Release v$V"
+git tag -a "v$V" -m "Glint $V"
+git push -q origin HEAD "v$V"
+gh release create "v$V" -R "$REPO" --title "Glint $V" --generate-notes >/dev/null
+
+echo "==> 2/4 Homebrew tap: point the formula at v$V"
+brew tap "${FORMULA%/*}" >/dev/null 2>&1 || true
+TAP=$(brew --repository "${FORMULA%/*}")
+git -C "$TAP" pull -q --ff-only
+URL="https://github.com/$REPO/archive/refs/tags/v$V.tar.gz"
+SHA=$(curl -fsSL "$URL" | shasum -a 256 | cut -d' ' -f1)
+python3 - "$TAP/Formula/glint.rb" "$URL" "$SHA" <<'PY'
+import re, sys
+path, url, sha = sys.argv[1:]
+s = open(path).read()
+s = re.sub(r'^  url ".*"$', f'  url "{url}"', s, count=1, flags=re.M)
+s = re.sub(r'^  sha256 ".*"$', f'  sha256 "{sha}"', s, count=1, flags=re.M)
+s = re.sub(r'\n  bottle do\n.*?\n  end\n', '\n', s, flags=re.S)   # old bottle is for the old version
+open(path, 'w').write(s)
+PY
+
+echo "==> 3/4 Bottle (builds from source once; build tools are removed afterwards)"
+BEFORE=$(brew list --formula -1 | sort)
+brew uninstall -q glint 2>/dev/null || true
+brew install -q --build-bottle "$FORMULA"
+WORK=$(mktemp -d); pushd "$WORK" >/dev/null
+brew bottle -q --json --root-url="https://github.com/$TAP_REPO/releases/download/glint-$V" "$FORMULA" >/dev/null
+JSON=$(ls ./*.bottle.json)
+read -r LOCAL REMOTE < <(python3 -c "import json,sys; t=list(json.load(open(sys.argv[1])).values())[0]['bottle']['tags']; t=list(t.values())[0]; print(t['local_filename'], t['filename'])" "$JSON")
+mv "$LOCAL" "$REMOTE"
+gh release create "glint-$V" -R "$TAP_REPO" --title "glint $V bottles" \
+  --notes "Prebuilt Homebrew bottle for glint $V (Apple silicon)." "$REMOTE" >/dev/null
+mv "$REMOTE" "$LOCAL"
+brew bottle -q --merge --write --no-commit "$JSON" >/dev/null
+popd >/dev/null; rm -rf "$WORK"
+git -C "$TAP" commit -qam "glint $V"
+git -C "$TAP" push -q
+# Remove build-only dependencies this step installed (rust, llvm, …).
+NEW=$(comm -13 <(echo "$BEFORE") <(brew list --formula -1 | sort) | grep -vx glint || true)
+[ -n "$NEW" ] && brew uninstall -q --ignore-dependencies $NEW
+
+echo "==> 4/4 Verify: reinstall from the bottle, restart Glint"
+brew reinstall -q "$FORMULA"
+[ "$(glint --version)" = "glint $V" ] || die "installed glint is not $V"
+AGENT="gui/$(id -u)/app.glint.Glint"
+launchctl print "$AGENT" >/dev/null 2>&1 && launchctl kickstart -k "$AGENT"
+echo "Released Glint $V: https://github.com/$REPO/releases/tag/v$V"

@@ -108,6 +108,15 @@ Homebrew builds Glint from source (about a minute; needs macOS 13+, and
 Liquid Glass needs macOS 26), so there's no unsigned download for Gatekeeper
 to block. Upgrade with `brew upgrade glint`.
 
+### Updating
+
+Glint updates itself. Twice a day it asks GitHub for the latest release (one
+anonymous request); a Homebrew install then runs `brew upgrade` for Glint
+alone and restarts into the new version the next time the panel closes. Run
+**Check for Glint Updates** from the panel or `glint update` to do it now, and
+set `[update] auto = false` in the config to turn it off. Builds from source
+are told when a new version is out.
+
 ### Replacing Spotlight on ⌘Space
 
 `glint setup` does it in one step, and the first time you open Glint it offers

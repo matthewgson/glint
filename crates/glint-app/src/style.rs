@@ -220,6 +220,20 @@ pub fn attrs_with_para(font: &NSFont, color: &NSColor, para: &NSMutableParagraph
     NSDictionary::from_slices(&keys, &values)
 }
 
+/// [`attrs`] with the glyphs moved up (positive) or down by `offset` points.
+pub fn attrs_shifted(font: &NSFont, color: &NSColor, truncate: Option<NSLineBreakMode>, offset: f64) -> Attrs {
+    let para = NSMutableParagraphStyle::new();
+    if let Some(mode) = truncate {
+        para.setLineBreakMode(mode);
+    }
+    let shift = objc2_foundation::NSNumber::new_f64(offset);
+    let keys: [&NSAttributedStringKey; 4] = unsafe {
+        [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName, objc2_app_kit::NSBaselineOffsetAttributeName]
+    };
+    let values: [&AnyObject; 4] = [font.as_ref(), color.as_ref(), para.as_ref(), shift.as_ref()];
+    NSDictionary::from_slices(&keys, &values)
+}
+
 pub fn attributed(text: &str, attrs: &Attrs) -> Retained<NSAttributedString> {
     unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(text), attrs) }
 }

@@ -17,6 +17,21 @@ pub struct Config {
     pub files: FilesConfig,
     pub claude: ClaudeConfig,
     pub appearance: AppearanceConfig,
+    pub update: UpdateConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Check GitHub for a new release twice a day; Homebrew installs upgrade
+    /// themselves and restart when the panel is next hidden.
+    pub auto: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { auto: true }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -88,6 +103,7 @@ impl Default for Config {
             files: FilesConfig::default(),
             claude: ClaudeConfig::default(),
             appearance: AppearanceConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -227,6 +243,9 @@ opacity = 0            # 0 = from Ghostty (min 0.85); or 0.0–1.0
 width = 760
 max_rows = 9
 liquid_glass = true    # glass style only
+
+[update]
+auto = true            # check GitHub twice a day; Homebrew installs upgrade themselves
 "#;
 
 #[cfg(test)]
