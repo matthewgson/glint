@@ -48,6 +48,27 @@ WORK=$(mktemp -d); pushd "$WORK" >/dev/null
 brew bottle -q --json --root-url="https://github.com/$TAP_REPO/releases/download/glint-$V" "$FORMULA" >/dev/null
 JSON=$(ls ./*.bottle.json)
 read -r LOCAL REMOTE < <(python3 -c "import json,sys; t=list(json.load(open(sys.argv[1])).values())[0]['bottle']['tags']; t=list(t.values())[0]; print(t['local_filename'], t['filename'])" "$JSON")
+# Homebrew builds with a scratch HOME (no keychain): sign the app in the
+# bottle here, so Accessibility permission carries over between versions.
+SIGN_ID="Glint Code Signing"
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGN_ID\""; then
+  T=$(mktemp -d)
+  tar -xzf "$LOCAL" -C "$T"
+  codesign --force --identifier app.glint.Glint --sign "$SIGN_ID" "$T"/glint/*/Glint.app
+  codesign --verify "$T"/glint/*/Glint.app
+  (cd "$T" && tar -czf - glint) > "$LOCAL"
+  rm -rf "$T"
+  python3 - "$JSON" "$(shasum -a 256 "$LOCAL" | cut -d' ' -f1)" <<'PY'
+import json, sys
+path, sha = sys.argv[1:]
+d = json.load(open(path))
+for f in d.values():
+    for t in f["bottle"]["tags"].values():
+        t["sha256"] = sha
+json.dump(d, open(path, "w"), indent=2)
+PY
+  echo "    signed with \"$SIGN_ID\""
+fi
 mv "$LOCAL" "$REMOTE"
 gh release create "glint-$V" -R "$TAP_REPO" --title "glint $V bottles" \
   --notes "Prebuilt Homebrew bottle for glint $V (Apple silicon)." "$REMOTE" >/dev/null

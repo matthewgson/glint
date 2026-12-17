@@ -38,7 +38,8 @@ PLIST
 # permission (paste, selected text) across updates. Ad hoc otherwise, which
 # ties the permission to this exact build.
 IDENTITY=${GLINT_SIGN_IDENTITY:-Glint Code Signing}
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
+# (Self-signed is fine: macOS only needs the same certificate each time.)
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
   codesign --force --identifier app.glint.Glint --sign "$IDENTITY" "$APP" >/dev/null
 else
   codesign --force --sign - "$APP" >/dev/null
