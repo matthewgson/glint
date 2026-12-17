@@ -21,6 +21,7 @@ pub enum CommandId {
     QuitGlint,
     CheckForUpdates,
     ClipboardHistory,
+    RestartGlint,
 }
 
 impl CommandId {
@@ -55,6 +56,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ReloadIndex, title: "Reload Glint Index", subtitle: "Glint", keywords: "refresh rescan reindex", symbol: "arrow.triangle.2.circlepath" },
     Command { id: CommandId::OpenConfig, title: "Open Glint Settings", subtitle: "Glint", keywords: "config preferences toml", symbol: "gearshape.fill" },
     Command { id: CommandId::ClipboardHistory, title: "Clipboard History", subtitle: "Glint", keywords: "clip clipboard paste copied pasteboard", symbol: "doc.on.clipboard" },
+    Command { id: CommandId::RestartGlint, title: "Restart Glint", subtitle: "Glint", keywords: "relaunch refresh reopen", symbol: "arrow.clockwise" },
     Command { id: CommandId::CheckForUpdates, title: "Check for Glint Updates", subtitle: "Glint", keywords: "update upgrade version", symbol: "arrow.down.circle" },
     Command { id: CommandId::QuitGlint, title: "Quit Glint", subtitle: "Glint", keywords: "exit", symbol: "xmark.circle.fill" },
 ];

@@ -143,13 +143,33 @@ pub fn relaunch(exe: &Path) -> bool {
         let _ = Command::new("/bin/launchctl").args(["kickstart", "-k", &format!("gui/{uid}/{label}")]).spawn();
         return false;
     }
-    let exe = crate::setup::stable_exe(exe);
+    start_after_exit(&crate::setup::stable_exe(exe), std::process::id());
+    true
+}
+
+/// Once process `pid` has exited (it holds the lock), start Glint from
+/// `exe`: through `open` when it lives in an app bundle, so macOS credits
+/// permissions (Accessibility) to Glint.app; otherwise the binary itself.
+pub fn start_after_exit(exe: &Path, pid: u32) {
+    let wait = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.05; done; ";
+    let (script, target) = match app_bundle(exe) {
+        Some(app) => (format!("{wait}exec /usr/bin/open \"$0\" --args --background"), app),
+        None => (format!("{wait}exec \"$0\" --background"), exe.to_path_buf()),
+    };
     let _ = Command::new("/bin/sh")
         .arg("-c")
-        .arg("sleep 1; exec \"$0\" --background")
-        .arg(exe)
+        .arg(script)
+        .arg(target)
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn();
-    true
+}
+
+/// `/…/Glint.app/Contents/MacOS/glint` → `/…/Glint.app`.
+pub fn app_bundle(exe: &Path) -> Option<std::path::PathBuf> {
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
 }
 
 unsafe extern "C" {
@@ -159,6 +179,12 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_app_bundle() {
+        assert_eq!(app_bundle(Path::new("/opt/homebrew/opt/glint/Glint.app/Contents/MacOS/glint")), Some("/opt/homebrew/opt/glint/Glint.app".into()));
+        assert_eq!(app_bundle(Path::new("/usr/local/bin/glint")), None);
+    }
 
     #[test]
     fn versions_compare() {

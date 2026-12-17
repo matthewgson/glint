@@ -754,6 +754,7 @@ impl Controller {
         for (title, action, key) in [
             ("Open Glint", sel!(showPanel:), ""),
             ("Reload Index", sel!(reloadIndex:), ""),
+            ("Restart Glint", sel!(restartGlint:), "r"),
             ("Settings…", sel!(openSettings:), ","),
         ] {
             let mi = unsafe {
@@ -880,7 +881,7 @@ impl Controller {
         self.engine.borrow_mut().save();
         self.hiding.set(false);
         if self.restart_pending.get() {
-            self.restart_into_update();
+            self.restart();
         }
     }
 
@@ -894,7 +895,7 @@ impl Controller {
                     self.restart_pending.set(true);
                     Some(format!("Glint {v} installed — it restarts when you close this panel"))
                 } else {
-                    self.restart_into_update();
+                    self.restart();
                     None
                 }
             }
@@ -913,7 +914,9 @@ impl Controller {
         }
     }
 
-    fn restart_into_update(&self) {
+    /// Quit and start again (a new version, a changed config, or just a
+    /// fresh start): ⌘R, "Restart Glint", the menu bar, `glint restart`.
+    pub fn restart(&self) {
         self.save();
         let exe = std::env::current_exe().unwrap_or_default();
         if glint_core::update::relaunch(&exe) {
@@ -1583,6 +1586,7 @@ impl Controller {
                 CommandId::OpenConfig => return self.open_config(),
                 CommandId::QuitGlint => NSApplication::sharedApplication(self.mtm).terminate(None),
                 CommandId::ClipboardHistory => return self.enter_clipboard_mode(),
+                CommandId::RestartGlint => return self.restart(),
                 CommandId::CheckForUpdates => {
                     // Keep the panel open to show the answer.
                     self.field.setStringValue(ns_string!(""));
@@ -2017,6 +2021,7 @@ impl Controller {
                 }
             }
             "," if mods.cmd => self.open_config(),
+            "r" if mods.cmd && !mods.shift => self.restart(),
             "w" if mods.cmd => self.hide(),
             d if mods.cmd && mode != Mode::Claude && d.len() == 1 && ('1'..='9').contains(&d.chars().next().unwrap()) => {
                 let n = d.parse::<usize>().unwrap() - 1;

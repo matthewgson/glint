@@ -116,6 +116,37 @@ pub fn update(args: Vec<String>) -> i32 {
     0
 }
 
+/// `glint restart`: restart the running Glint (or start it).
+pub fn restart() -> i32 {
+    let domain = format!("gui/{}", unsafe { libc_getuid() });
+    let agent = format!("{domain}/{AGENT_LABEL}");
+    let pid = setup::running_glint();
+    let launchd_runs_it = Command::new("/bin/launchctl").args(["print", &agent]).output().is_ok_and(|o| o.status.success());
+    if launchd_runs_it {
+        let _ = Command::new("/bin/launchctl").args(["kickstart", "-k", &agent]).status();
+        println!("✓ Restarted Glint.");
+        return 0;
+    }
+    // Started by hand (`open Glint.app`): start it again from where it runs.
+    let exe = pid
+        .and_then(|p| Command::new("/bin/ps").args(["-o", "comm=", "-p", &p.to_string()]).output().ok())
+        .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
+    match pid {
+        Some(p) => {
+            glint_core::update::start_after_exit(&exe, p as u32);
+            stop(p);
+            println!("✓ Restarted Glint.");
+        }
+        None => {
+            glint_core::update::start_after_exit(&exe, std::process::id());
+            println!("Glint wasn't running; starting it.");
+        }
+    }
+    0
+}
+
 /// Restart a running Glint so it runs the newly installed version.
 fn restart_running() {
     let domain = format!("gui/{}", unsafe { libc_getuid() });

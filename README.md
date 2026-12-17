@@ -108,6 +108,7 @@ History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 | <kbd>⌘.</kbd> | | Stop |
 | <kbd>esc</kbd> | Clear, then hide | Back to search |
 | <kbd>⌘,</kbd> | Open config | Open config |
+| <kbd>⌘R</kbd> | Restart Glint (also in the menu bar, or `glint restart`) | Restart Glint |
 
 **Clipboard history** (<kbd>⌃⌘V</kbd>): <kbd>↩</kbd> paste · <kbd>⌘C</kbd> copy
 only · <kbd>⌘P</kbd> pin · <kbd>⌘⌫</kbd> delete. **Text actions**: when Claude

@@ -64,6 +64,11 @@ define_class!(
         fn reload_index(&self, _sender: Option<&AnyObject>) {
             controller::with(|c| c.reload());
         }
+
+        #[unsafe(method(restartGlint:))]
+        fn restart_glint(&self, _sender: Option<&AnyObject>) {
+            controller::with(|c| c.restart());
+        }
     }
 );
 
