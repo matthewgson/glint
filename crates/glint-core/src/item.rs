@@ -15,6 +15,10 @@ pub enum Kind {
     Claude,
     /// A search shortcut (`gs …` → Google Scholar).
     Web,
+    /// A favorite site (`[sites]` in the config).
+    Site,
+    /// An address you typed (`yahoo.com`).
+    Address,
     /// A Claude action on the selected text.
     TextAction,
     /// A clipboard history entry.
@@ -33,6 +37,8 @@ impl Kind {
             Kind::File => "Files",
             Kind::Claude => "Claude Code",
             Kind::Web => "Web Search",
+            Kind::Site => "Sites",
+            Kind::Address => "Address",
             Kind::TextAction => "Selected Text",
             Kind::Clip => "Clipboard History",
             Kind::Dictionary => "Dictionary",
@@ -89,10 +95,13 @@ impl Item {
 
     /// Stable identity for learning which item was picked for a query.
     /// `None` for results that only make sense for one query (calculator,
-    /// "Ask Claude").
+    /// web searches, "Ask Claude").
     pub fn key(&self) -> Option<String> {
         match &self.action {
             Action::Open(p) => Some(p.to_string_lossy().into_owned()),
+            // Every web search has its own URL: nothing to learn, and what you
+            // search the web for doesn't belong in a file. Nor where you go.
+            Action::OpenUrl(_) if matches!(self.kind, Kind::Web | Kind::Address) => None,
             Action::OpenUrl(u) => Some(format!("url:{u}")),
             Action::Command(id) => Some(format!("cmd:{id:?}")),
             Action::TextAction(t) => Some(format!("text:{t}")),

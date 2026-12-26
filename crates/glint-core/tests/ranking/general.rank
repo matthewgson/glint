@@ -91,6 +91,18 @@
 +app Photo Booth
 +app Reminders uses=20 days=3
 
+# your favorite sites: `[sites]` in the config
++site bfss https://www.example.edu/bfss
++site sla https://sla.example.com
++site City Library https://lib.example.edu
+# your browser's favorites
++bookmark Canvas Dashboard https://canvas.school.example.edu/
++bookmark Journal of Finance: Early View Articles https://onlinelibrary.example.com/toc/15406261/0/0
++bookmark Sign in https://www.wrds.example.com/login
++bookmark Slack | general https://slack.example.com
++bookmark Safari Extensions Gallery https://extensions.example.com
++bookmark Budget Template https://sheets.example.com/budget
+
 # ---------------------------------------------------------------- apps by name
 safari => app:Safari
 saf => app:Safari
@@ -406,6 +418,81 @@ terminal => app:Terminal
 w-2 => file:W-2 Employer.pdf
 # an unknown keyword is an ordinary search
 resume 2026 => file:Resume 2026.pdf
+
+# Google AI Mode, by keyword
+ga why do firms pay dividends => web:Search Google AI for “why do firms pay dividends”
+
+# ---------------------------------------------------------------- web searches under every query
+@forget
+why do firms pay dividends => top2 web:Search Google AI for “why do firms pay dividends”
+why do firms pay dividends => top3 web:Search Google for “why do firms pay dividends”
+why do firms pay dividends => top4 web:Search YouTube for “why do firms pay dividends”
+why do firms pay dividends => claude:*     # ↩ still asks Claude when nothing matches
+budget => file:Budget 2026.xlsx before web:Search Google AI for “budget”
+safari => app:Safari before web:Search Google AI for “safari”
+downloads/ => no web                       # folders only
+gs asset pricing => not web:Search Google AI for “gs asset pricing”
+
+# ---------------------------------------------------------------- favorite sites
+bfss => site:bfss
+BFSS => site:bfss
+bf => site:bfss
+library => site:City Library
+city lib => site:City Library
+sla => site:sla                            # typed in full, a name you chose wins
+slac => app:Slack
+# they never crowd out apps and files
+s => app:Safari | app:Slack
+b => not site:City Library
+calculator => app:Calculator
+bfss/ => no site
+# learned like everything else
+@pick l => site:City Library x2
+l => site:City Library
+@forget
+
+# ---------------------------------------------------------------- browser favorites
+canvas => site:Canvas Dashboard
+canv => site:Canvas Dashboard
+dashboard canvas => site:Canvas Dashboard  # any order
+journal finance => site:Journal of Finance: Early View Articles
+wrds => site:Sign in                       # by address when the title doesn't say
+wrds sign => site:Sign in
+wrds => site:Sign in before file:*
+# below apps, commands and files of that name
+slack => app:Slack
+safari => app:Safari
+budget => file:Budget 2026.xlsx before site:Budget Template
+calendar => no site
+# whole words only: long titles would fuzzily match anything
+jof => no site
+com => no site                             # not every .com address
+example.com => no site
+
+# ---------------------------------------------------------------- addresses, as in a browser's address bar
+yahoo.com => address:Open yahoo.com
+Yahoo.com/ => address:Open Yahoo.com
+www.example.edu => address:Open www.example.edu
+finance.yahoo.com/quote/AAPL => address:Open finance.yahoo.com/quote/AAPL
+https://example.org/a?b=c d => no address  # a sentence, not an address
+https://example.org/a?b=c => address:Open example.org/a?b=c
+localhost:3000 => address:Open localhost:3000
+192.168.1.1 => address:Open 192.168.1.1
+claude.ai => address:Open claude.ai        # .ai is also a file type, but there is no such file
+yahoo => no address
+# files whose type is also a country's ending (.md, .rs, .sh) keep winning
+readme.md => file:README.md
+readme.md => file:README.md before address:Open readme.md
+package.json => no address
+app.tsx => file:App.tsx
+3.5/2 => calc:*
+budget 2026.xlsx => no address
+c => not site:Canvas Dashboard             # one letter is an app
+canvas/ => no site
+# learned like everything else
+@pick view => site:Journal of Finance: Early View Articles x2
+vie => site:Journal of Finance: Early View Articles
+@forget
 
 # ---------------------------------------------------------------- claude text actions
 grammar => text:Fix Spelling and Grammar

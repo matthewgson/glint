@@ -18,6 +18,9 @@ use crate::paths;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// The answer to this question has begun, in this session. From here on
+    /// the question is saved, and the session can be resumed.
+    Session(String),
     /// A chunk of assistant text, to append.
     Text(String),
     /// Claude started a new assistant message after earlier output (e.g.
@@ -96,6 +99,43 @@ pub fn find_binary(cfg: &ClaudeConfig) -> Option<PathBuf> {
         return p.exists().then_some(p);
     }
     login_path().split(':').map(|dir| Path::new(dir).join("claude")).find(|p| p.is_file())
+}
+
+/// A chat to carry on in a terminal.
+pub struct Continue<'a> {
+    pub session_id: Option<&'a str>,
+    /// Where the chat has been running.
+    pub cwd: &'a Path,
+    /// Sent right away; empty = just open the chat.
+    pub say: &'a str,
+}
+
+/// The shell command that continues a chat, and the folder to run it in.
+pub fn continue_in_terminal(cfg: &ClaudeConfig, chat: Continue) -> (String, PathBuf) {
+    let binary = find_binary(cfg).map_or("claude".to_string(), |b| b.to_string_lossy().into_owned());
+    let own = paths::data_dir().join("chats");
+    let _ = std::fs::create_dir_all(&own);
+    continue_command(&binary, chat, paths::home(), &own)
+}
+
+/// Claude Code asks whether to trust a folder the first time it runs there,
+/// but for the home folder every time (its default answer: exit). Chats that
+/// live there go on in Glint's `own` empty folder, trusted once. (Not with
+/// `--add-dir ~`: that asks every time too. Claude can still open your files.)
+fn continue_command(binary: &str, chat: Continue, home: &Path, own: &Path) -> (String, PathBuf) {
+    let mut cmd = sh_quote(binary);
+    if let Some(id) = chat.session_id {
+        cmd.push_str(&format!(" --resume {}", sh_quote(id)));
+    }
+    let dir = if chat.cwd == home { own } else { chat.cwd };
+    if !chat.say.trim().is_empty() {
+        cmd.push_str(&format!(" -- {}", sh_quote(chat.say.trim())));
+    }
+    (cmd, dir.to_path_buf())
+}
+
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Start a question. `on_event` is called from a background thread.
@@ -179,6 +219,7 @@ pub fn ask(
 pub struct StreamParser {
     pub session_id: Option<String>,
     emitted_text: bool,
+    began: bool,
 }
 
 impl StreamParser {
@@ -192,6 +233,12 @@ impl StreamParser {
         let mut out = Vec::new();
         match v.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
+                if !self.began
+                    && let Some(id) = &self.session_id
+                {
+                    self.began = true;
+                    out.push(Event::Session(id.clone()));
+                }
                 let ev = &v["event"];
                 match ev["type"].as_str() {
                     Some("message_start") if self.emitted_text => out.push(Event::MessageBreak),
@@ -240,6 +287,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn continues_in_a_terminal() {
+        let (home, own) = (Path::new("/Users/me"), Path::new("/Users/me/Library/Application Support/Glint/chats"));
+        let cmd = |session_id, cwd: &str, say| continue_command("/Users/me/.local/bin/claude", Continue { session_id, cwd: Path::new(cwd), say }, home, own);
+        // A project folder: right there.
+        assert_eq!(cmd(Some("ab-1"), "/Users/me/my code", ""), ("'/Users/me/.local/bin/claude' --resume 'ab-1'".into(), "/Users/me/my code".into()));
+        // The home folder: in Glint's own.
+        assert_eq!(
+            cmd(Some("ab-1"), "/Users/me", "Continue."),
+            ("'/Users/me/.local/bin/claude' --resume 'ab-1' -- 'Continue.'".into(), own.to_path_buf())
+        );
+        // What you typed goes along, whatever is in it.
+        assert_eq!(cmd(None, "/x", " what's $HOME; `ls`? ").0, r#"'/Users/me/.local/bin/claude' -- 'what'\''s $HOME; `ls`?'"#);
+    }
+
+    #[test]
     fn parses_stream() {
         let lines = [
             r#"{"type":"system","subtype":"init","session_id":"abc"}"#,
@@ -255,6 +317,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
+                Event::Session("abc".into()),
                 Event::Text("Hel".into()),
                 Event::Text("lo".into()),
                 Event::ToolUse { name: "Bash".into(), detail: "git status".into() },

@@ -46,6 +46,9 @@ pub struct Fixture {
     pub dirs: Vec<String>,
     /// (name, use count, days since last use)
     pub apps: Vec<(String, u32, u64)>,
+    /// (name, URL)
+    pub sites: Vec<(String, String)>,
+    pub bookmarks: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -64,9 +67,11 @@ fn kind(s: &str) -> Result<Kind, String> {
         "calc" => Kind::Calculator,
         "claude" => Kind::Claude,
         "web" => Kind::Web,
+        "site" => Kind::Site,
+        "address" => Kind::Address,
         "text" => Kind::TextAction,
         "dict" => Kind::Dictionary,
-        _ => return Err(format!("unknown kind {s:?} (app, file, folder, cmd, setting, calc, claude, web, text)")),
+        _ => return Err(format!("unknown kind {s:?} (app, file, folder, cmd, setting, calc, claude, web, site, address, text)")),
     })
 }
 
@@ -80,6 +85,8 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Calculator => "calc",
         Kind::Claude => "claude",
         Kind::Web => "web",
+        Kind::Site => "site",
+        Kind::Address => "address",
         Kind::TextAction => "text",
         Kind::Clip => "clip",
         Kind::Dictionary => "dict",
@@ -134,6 +141,12 @@ pub fn parse(text: &str) -> Result<Spec, String> {
             spec.fixture.files.push(p.trim().into());
         } else if let Some(p) = l.strip_prefix("+dir ") {
             spec.fixture.dirs.push(p.trim().into());
+        } else if let Some(rest) = l.strip_prefix("+site ") {
+            let (name, url) = rest.trim().rsplit_once(' ').ok_or_else(|| err("+site needs a name and a URL".into()))?;
+            spec.fixture.sites.push((name.trim().into(), url.into()));
+        } else if let Some(rest) = l.strip_prefix("+bookmark ") {
+            let (name, url) = rest.trim().rsplit_once(' ').ok_or_else(|| err("+bookmark needs a title and a URL".into()))?;
+            spec.fixture.bookmarks.push((name.trim().into(), url.into()));
         } else if let Some(rest) = l.strip_prefix("+app ") {
             let mut name = Vec::new();
             let (mut uses, mut days) = (0, 365);
@@ -324,6 +337,7 @@ pub fn fixture_engine(fixture: &Fixture, home: &Path) -> std::io::Result<Engine>
     config.files.include_dropbox = false;
     config.files.import_zoxide = false;
     config.files.watch = false;
+    config.sites = fixture.sites.iter().map(|(n, u)| (n.clone(), crate::shortcuts::ShortcutConfig::Url(u.clone()))).collect();
     let mut engine = Engine::new(config, std::sync::Arc::new(|| {}));
     let now = crate::frecency::now();
     let mut apps = Vec::new();
@@ -336,6 +350,7 @@ pub fn fixture_engine(fixture: &Fixture, home: &Path) -> std::io::Result<Engine>
         apps.push(crate::apps::App { name: name.clone(), path });
     }
     engine.set_apps(apps, usage);
+    engine.set_bookmarks(fixture.bookmarks.iter().filter_map(|(t, u)| crate::bookmarks::Bookmark::new(t, u)).collect());
     engine.ephemeral_history();
     while engine.is_indexing() {
         std::thread::sleep(std::time::Duration::from_millis(5));

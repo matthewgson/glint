@@ -5,7 +5,9 @@
 //! math, remember what you open (frecency, zoxide-style), and talk to the
 //! Claude Code CLI. The macOS front end lives in `glint-app`.
 
+pub mod address;
 pub mod apps;
+pub mod bookmarks;
 pub mod calc;
 pub mod claude;
 pub mod clipboard;

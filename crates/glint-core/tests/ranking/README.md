@@ -34,7 +34,7 @@ The query is trimmed. Expectations:
 | `no calc` | nothing of that kind is shown |
 
 A target is `kind:Title`, where the kind is one of `app`, `file`, `folder`,
-`cmd`, `setting`, `calc` or `claude`. Titles are case-insensitive. `*` matches
+`cmd`, `setting`, `calc`, `web`, `site` or `claude`. Titles are case-insensitive. `*` matches
 any title, and `@text` also requires the path to contain `text`
 (`file:README.md@webapp`).
 
@@ -54,3 +54,5 @@ Fixture lines (suite only, ignored by `rankcheck`):
 | `+file Documents/Budget 2026.xlsx` | an empty file, and its folders |
 | `+dir Documents/Empty` | a folder |
 | `+app Safari uses=2000 days=0` | an app, used 2000 times, last today (macOS's `kMDItemUseCount` / `kMDItemLastUsedDate`); no `uses` means never used |
+| `+site bfss https://example.edu/bfss` | a favorite site (`[sites]` in the config) |
+| `+bookmark Canvas https://canvas.example.edu` | a favorite in your browser |

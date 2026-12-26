@@ -87,6 +87,5 @@ brew uninstall -q "$FORMULA"
 brew install -q "$FORMULA"
 grep -q '"poured_from_bottle": *true' "$(brew --prefix "$FORMULA")/INSTALL_RECEIPT.json" || die "glint was not poured from the bottle"
 [ "$(glint --version)" = "glint $V" ] || die "installed glint is not $V"
-AGENT="gui/$(id -u)/app.glint.Glint"
-launchctl print "$AGENT" >/dev/null 2>&1 && launchctl kickstart -k "$AGENT"
+glint restart   # /Applications/Glint.app links to Homebrew's; a test build there gives way to it
 echo "Released Glint $V: https://github.com/$REPO/releases/tag/v$V"

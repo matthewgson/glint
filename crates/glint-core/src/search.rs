@@ -14,7 +14,9 @@ use std::sync::mpsc::{Receiver, channel};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatchConfig, Matcher, Utf32Str};
 
+use crate::address::{self, Address};
 use crate::apps::{self, App};
+use crate::bookmarks::{self, Bookmark};
 use crate::calc;
 use crate::commands::{COMMANDS, CommandId, SETTINGS};
 use crate::config::Config;
@@ -23,12 +25,14 @@ use crate::frecency::Frecency;
 use crate::item::{Action, Item, Kind};
 use crate::learn::Learned;
 use crate::paths;
+use crate::shortcuts::{self, Shortcut, Site};
 use crate::watch::Watcher;
 
 const MAX_APPS: usize = 6;
 const MAX_COMMANDS: usize = 4;
 const MAX_FOLDERS: usize = 4;
 const MAX_FILES: usize = 8;
+const MAX_SITES: usize = 4;
 /// How many raw file matches to re-rank (basename + frecency bonuses).
 const FILE_RERANK_POOL: usize = 200;
 
@@ -56,8 +60,17 @@ impl Results {
 pub struct Engine {
     pub config: Config,
     /// Search shortcuts and Claude text actions (built-ins + config).
-    pub shortcuts: Vec<crate::shortcuts::Shortcut>,
+    pub shortcuts: Vec<Shortcut>,
     pub text_actions: Vec<crate::textactions::TextAction>,
+    sites: Vec<Site>,
+    /// Web searches offered under every query, and by `WEB_KEYS`.
+    fallbacks: Vec<Shortcut>,
+    /// Your browser's favorites, re-read in the background when they change.
+    bookmarks: Vec<Bookmark>,
+    bookmark_files: Vec<PathBuf>,
+    bookmark_stamp: Vec<Option<std::time::SystemTime>>,
+    pending_bookmarks: Option<Receiver<(Vec<Option<std::time::SystemTime>>, bookmarks::Loaded)>>,
+    bookmarks_denied: bool,
     apps: Vec<App>,
     frecency: Frecency,
     files: FileIndex,
@@ -79,6 +92,8 @@ pub struct Engine {
     /// only recompute the file section.
     query: String,
     sync_sections: Vec<Section>,
+    /// The query, if it is an address (`yahoo.com`).
+    address: Option<Address>,
     /// Set by the FSEvents stream on the application folders.
     apps_dirty: Arc<AtomicBool>,
     _apps_watcher: Option<Watcher>,
@@ -88,8 +103,16 @@ impl Engine {
     /// `notify` fires (from any thread) when new indexed paths have
     /// arrived; the owner should then call [`Engine::refresh_files`].
     pub fn new(config: Config, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let shortcuts = shortcuts::resolve(&config.shortcuts);
         let mut engine = Self {
-            shortcuts: crate::shortcuts::resolve(&config.shortcuts),
+            sites: shortcuts::resolve_sites(&config.sites),
+            fallbacks: shortcuts::pick(&config.web.fallback, &shortcuts),
+            shortcuts,
+            bookmarks: Vec::new(),
+            bookmark_files: Vec::new(),
+            bookmark_stamp: Vec::new(),
+            pending_bookmarks: None,
+            bookmarks_denied: false,
             text_actions: crate::textactions::resolve(&config.text_actions),
             apps: Vec::new(),
             frecency: Frecency::load(paths::data_dir().join("frecency.tsv")),
@@ -107,6 +130,7 @@ impl Engine {
             pending_usage: None,
             query: String::new(),
             sync_sections: Vec::new(),
+            address: None,
             apps_dirty: Arc::new(AtomicBool::new(false)),
             _apps_watcher: None,
             config,
@@ -154,6 +178,64 @@ impl Engine {
         });
         self.pending_zoxide = Some(rx);
         self.zoxide_imported = Some(std::time::Instant::now());
+    }
+
+    /// Start finding a browser's favorites: the one named in `[web]
+    /// bookmarks`, or `default_browser` (a bundle id).
+    pub fn sync_bookmarks(&mut self, default_browser: Option<&str>) {
+        let browser = match self.config.web.bookmarks.trim() {
+            "default" => default_browser.unwrap_or(""),
+            name => name,
+        };
+        self.bookmark_files = bookmarks::files(browser);
+        self.bookmark_stamp.clear();
+        self.refresh_bookmarks();
+    }
+
+    /// Re-read the favorites if the browser changed them. Call when the panel
+    /// opens: it returns at once, and they are there before you have typed.
+    pub fn refresh_bookmarks(&mut self) {
+        self.poll_bookmarks();
+        if self.bookmark_files.is_empty() || self.pending_bookmarks.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (files, old) = (self.bookmark_files.clone(), self.bookmark_stamp.clone());
+        std::thread::spawn(move || {
+            let stamp = bookmarks::stamp(&files);
+            if stamp != old {
+                let _ = tx.send((stamp, bookmarks::load(&files)));
+            }
+        });
+        self.pending_bookmarks = Some(rx);
+    }
+
+    fn poll_bookmarks(&mut self) {
+        let Some(rx) = &self.pending_bookmarks else { return };
+        match rx.try_recv() {
+            Ok((stamp, loaded)) => {
+                self.bookmarks_denied = loaded.denied;
+                // Refused: look again next time, permission may come.
+                self.bookmark_stamp = if loaded.denied { Vec::new() } else { stamp };
+                self.set_bookmarks(loaded.bookmarks);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {} // unchanged
+        }
+        self.pending_bookmarks = None;
+    }
+
+    /// Those already in `[sites]` are left out: you named them yourself.
+    pub fn set_bookmarks(&mut self, mut list: Vec<Bookmark>) {
+        let bare = |u: &str| u.trim_end_matches('/').to_string();
+        let named: Vec<String> = self.sites.iter().map(|s| bare(&s.url)).collect();
+        list.retain(|b| !named.contains(&bare(&b.url)));
+        self.bookmarks = list;
+    }
+
+    /// How many favorites are known, or `None` if macOS won't let Glint read them.
+    pub fn bookmark_count(&self) -> Option<usize> {
+        (!self.bookmarks_denied).then_some(self.bookmarks.len())
     }
 
     pub fn indexed_files(&self) -> u64 {
@@ -257,11 +339,13 @@ impl Engine {
 
     pub fn search(&mut self, query: &str) -> Results {
         self.poll_zoxide();
+        self.poll_bookmarks();
         if self.apps_dirty.swap(false, Ordering::Relaxed) {
             self.apps = apps::scan();
             self.load_app_usage();
         }
         let q = query.trim();
+        self.address = address::parse(q);
         self.folders_only = q.len() > 1 && q.ends_with('/');
         let q = if self.folders_only { q.trim_end_matches('/') } else { q };
         self.query = q.to_string();
@@ -292,21 +376,9 @@ impl Engine {
         }
 
         // `gs asset pricing`: a web search, first (the query is clearly not a name).
-        if let Some((s, rest)) = crate::shortcuts::parse(q, &self.shortcuts) {
-            let url = s.url_for(rest);
-            self.sync_sections.insert(0, Section {
-                title: Kind::Web.section_title(),
-                items: vec![Item {
-                    kind: Kind::Web,
-                    title: format!("Search {} for “{rest}”", s.name),
-                    subtitle: format!("{} {}", s.keyword, url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("")),
-                    action: Action::OpenUrl(url),
-                    icon_path: None,
-                    symbol: Some("globe"),
-                    score: u32::MAX - 1,
-                    highlights: Vec::new(),
-                }],
-            });
+        if let Some((s, rest)) = shortcuts::parse(q, &self.shortcuts) {
+            let items = vec![web_item(s, rest, u32::MAX - 1)];
+            self.sync_sections.insert(0, Section { title: Kind::Web.section_title(), items });
             self.files.set_query("");
             return self.assemble();
         }
@@ -317,12 +389,17 @@ impl Engine {
             (self.match_apps(&pattern, &q_lower), self.match_commands(&pattern, &q_lower))
         };
         let folders = self.match_folders(&pattern);
-        let (web, text) = if self.folders_only {
-            (Vec::new(), Vec::new())
+        let (sites, web, text) = if self.folders_only {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
-            (self.match_shortcuts(&pattern, &q_lower), self.match_text_actions(&pattern, &q_lower, None))
+            (
+                self.match_sites(&pattern, &q_lower),
+                self.match_shortcuts(&pattern, &q_lower),
+                self.match_text_actions(&pattern, &q_lower, None),
+            )
         };
         for (title, items) in [
+            (Kind::Site.section_title(), sites),
             (Kind::Web.section_title(), web),
             (Kind::TextAction.section_title(), text),
             (Kind::Application.section_title(), apps),
@@ -360,6 +437,15 @@ impl Engine {
         if !files.is_empty() {
             sections.push(Section { title: Kind::File.section_title(), items: files });
         }
+        // An address goes first, unless it's the name of a file: `main.rs`.
+        if let Some(a) = &self.address {
+            let is_file = a.file_type.as_ref().is_some_and(|t| {
+                let of_type = |i: &Item| i.path().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case(t.as_str()));
+                sections.iter().flat_map(|s| &s.items).any(of_type)
+            });
+            let items = vec![address_item(&a.url, if is_file { 0 } else { u32::MAX - 1 })];
+            sections.push(Section { title: Kind::Address.section_title(), items });
+        }
         // Calculator pinned first; the rest ordered by their best hit.
         let calc_first = sections.first().is_some_and(|s| s.title == Kind::Calculator.section_title()) as usize;
         sections[calc_first..].sort_by_key(|s| std::cmp::Reverse(s.items.first().map_or(0, |i| i.score)));
@@ -389,7 +475,41 @@ impl Engine {
                 highlights: Vec::new(),
             }],
         });
+        // Then the web, unless the query already is a web search (`gs …`).
+        if !self.folders_only && !self.fallbacks.is_empty() && shortcuts::parse(&self.query, &self.shortcuts).is_none() {
+            let mut items: Vec<Item> = self.fallbacks.iter().map(|s| web_item(s, &self.query, 0)).collect();
+            for ((item, s), key) in items.iter_mut().zip(&self.fallbacks).zip(shortcuts::WEB_KEYS) {
+                item.subtitle = format!("{} — press {key} from anywhere", s.keyword);
+            }
+            sections.push(Section { title: "Search the Web", items });
+        }
         Results { query: self.query.clone(), sections }
+    }
+
+    /// The `n`th `[web] fallback` search, for any text (`WEB_KEYS[n]`).
+    pub fn web_search(&self, n: usize, query: &str) -> Option<Item> {
+        let q = query.trim();
+        self.fallbacks.get(n).filter(|_| !q.is_empty()).map(|s| web_item(s, q, 0))
+    }
+
+    /// ⌘L: `text` as if typed in a browser's address bar. A site of yours by
+    /// its name, else an address (`yahoo` → yahoo.com); several words are a
+    /// Google search.
+    pub fn go_to(&self, text: &str) -> Option<Item> {
+        let text = text.trim();
+        if let Some(site) = self.sites.iter().find(|s| s.names.iter().any(|n| n.eq_ignore_ascii_case(text))) {
+            return Some(address_item(&site.url, 0));
+        }
+        if let Some(url) = address::force(text) {
+            return Some(address_item(&url, 0));
+        }
+        let google = self.shortcuts.iter().find(|s| s.keyword == "g").or(self.fallbacks.first());
+        google.filter(|_| !text.is_empty()).map(|s| web_item(s, text, 0))
+    }
+
+    /// The keys that search the web, and where.
+    pub fn web_keys(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        shortcuts::WEB_KEYS.into_iter().zip(self.fallbacks.iter().map(|s| s.name.as_str()))
     }
 
     fn match_apps(&mut self, pattern: &Pattern, q_lower: &str) -> Vec<Item> {
@@ -439,6 +559,90 @@ impl Engine {
                 highlights: Vec::new(),
             })
             .collect()
+    }
+
+    /// Favorite sites, ranked like apps. You chose the name, so typing all
+    /// of it means the site, however much you use an app that starts like it.
+    fn match_sites(&mut self, pattern: &Pattern, q_lower: &str) -> Vec<Item> {
+        let mut hits = Vec::new();
+        for site in &self.sites {
+            let mut best = None;
+            for name in &site.names {
+                let Some(s) = pattern.score(Utf32Str::new(name, &mut self.buf), &mut self.name_matcher) else { continue };
+                let bonus = name_bonus(name, q_lower);
+                if bonus == 0 && q_lower.chars().count() < 3 {
+                    continue; // a stray letter or two
+                }
+                let exact = if name.to_lowercase() == q_lower { 200 } else { 0 };
+                let launcher_bonus = if bonus > 0 { 120 } else { 0 };
+                best = best.max(Some((s + bonus + launcher_bonus + 30 + exact).saturating_sub(extra_len(name, q_lower))));
+            }
+            if let Some(score) = best {
+                let mut item = Item {
+                    kind: Kind::Site,
+                    title: site.title().to_string(),
+                    subtitle: site.short_url().to_string(),
+                    action: Action::OpenUrl(site.url.clone()),
+                    icon_path: None,
+                    symbol: Some("star.fill"),
+                    score,
+                    highlights: Vec::new(),
+                };
+                item.score += item.key().and_then(|k| self.boosts.get(&k).copied()).unwrap_or(0);
+                hits.push(item);
+            }
+        }
+        self.match_bookmarks(pattern, q_lower, &mut hits);
+        hits.sort_by_key(|i| std::cmp::Reverse(i.score));
+        hits.truncate(MAX_SITES);
+        hits
+    }
+
+    /// Browser favorites have whatever title the page had, often a long one:
+    /// every word you type must be in it (or in the address) as typed. Only
+    /// the whole title or address ranks like an app; part of it comes after
+    /// your own files of that name.
+    fn match_bookmarks(&mut self, pattern: &Pattern, q_lower: &str, hits: &mut Vec<Item>) {
+        let chars = q_lower.chars().count() as u32;
+        if chars < 2 {
+            return;
+        }
+        // Score them all, then build only the rows that can be shown.
+        let mut best: Vec<(u32, &Bookmark)> = Vec::new();
+        for b in &self.bookmarks {
+            if !q_lower.split_whitespace().all(|w| b.hay.contains(w)) {
+                continue;
+            }
+            let (mut score, mut bonus) = (16 * chars, 0);
+            for name in [&b.title, &b.host] {
+                if let Some(s) = pattern.score(Utf32Str::new(name, &mut self.buf), &mut self.name_matcher) {
+                    score = score.max(s);
+                }
+                bonus = bonus.max(name_bonus(name, q_lower));
+            }
+            if bonus == 0 && chars < 3 {
+                continue;
+            }
+            let launcher_bonus = match bonus {
+                0 => 0,
+                1..40 => 30, // a later word
+                40..110 => 60,
+                _ => 120, // all of it
+            };
+            let learned = if self.boosts.is_empty() { 0 } else { self.boosts.get(&format!("url:{}", b.url)).copied().unwrap_or(0) };
+            best.push(((score + bonus + launcher_bonus).saturating_sub(extra_len(&b.title, q_lower)) + learned, b));
+        }
+        best.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        hits.extend(best.into_iter().take(MAX_SITES).map(|(score, b)| Item {
+            kind: Kind::Site,
+            title: b.title.clone(),
+            subtitle: shortcuts::short_url(&b.url).to_string(),
+            action: Action::OpenUrl(b.url.clone()),
+            icon_path: None,
+            symbol: Some("bookmark.fill"),
+            score,
+            highlights: Vec::new(),
+        }));
     }
 
     /// Typing a shortcut's keyword (`gs`) or name (`scholar`) offers it: ↩
@@ -550,6 +754,9 @@ impl Engine {
             t.max(k)
         };
         for c in COMMANDS {
+            if c.id == CommandId::AllowBookmarks && !self.bookmarks_denied {
+                continue;
+            }
             if let Some(s) = score_of(c.title, c.keywords, &mut self.buf, &mut self.name_matcher) {
                 // `lo` + ↩ must not log you out: destructive commands need
                 // most of their name (or a keyword like `reboot`) typed.
@@ -583,7 +790,7 @@ impl Engine {
         if hits.is_empty()
             && let Some(words) = crate::typo::query_words(q_lower)
         {
-            for c in COMMANDS {
+            for c in COMMANDS.iter().filter(|c| c.id != CommandId::AllowBookmarks) {
                 if let Some(s) = crate::typo::score(&words, c.title) {
                     hits.push(Item {
                         kind: Kind::Command,
@@ -656,8 +863,10 @@ impl Engine {
             let score = (s + frecency_bonus(self.frecency.score(&path)) + learned).saturating_sub(depth_penalty);
             hits.push((score, path, hit.is_dir));
         }
-        // Nothing matched: maybe a typo ("itinerery"). Scans file names only.
+        // Nothing matched: maybe a typo ("itinerery"). Scans file names only,
+        // all of them, so not for what is plainly an address.
         if hits.is_empty()
+            && self.address.as_ref().is_none_or(|a| a.file_type.is_some())
             && let Some(words) = crate::typo::query_words(&self.query)
         {
             for hit in self.files.typo_search(&words, FILE_RERANK_POOL) {
@@ -709,6 +918,34 @@ impl Engine {
                 }
             })
             .collect()
+    }
+}
+
+fn web_item(s: &Shortcut, query: &str, score: u32) -> Item {
+    let url = s.url_for(query);
+    Item {
+        kind: Kind::Web,
+        title: format!("Search {} for “{query}”", s.name),
+        subtitle: format!("{} {}", s.keyword, url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("")),
+        action: Action::OpenUrl(url),
+        icon_path: None,
+        symbol: Some(if s.keyword == "ga" { "sparkle.magnifyingglass" } else { "globe" }),
+        score,
+        highlights: Vec::new(),
+    }
+}
+
+fn address_item(url: &str, score: u32) -> Item {
+    let shown = url.split_once("://").map_or(url, |(_, rest)| rest).trim_end_matches('/');
+    Item {
+        kind: Kind::Address,
+        title: format!("Open {shown}"),
+        subtitle: if score == 0 { "in your browser — press ⌘L from anywhere".into() } else { "in your browser".into() },
+        action: Action::OpenUrl(url.to_string()),
+        icon_path: None,
+        symbol: Some("safari"),
+        score,
+        highlights: Vec::new(),
     }
 }
 
@@ -813,10 +1050,13 @@ fn acronym_like(text: &str, indices: &mut [u32]) -> bool {
 
 fn name_bonus(name: &str, q_lower: &str) -> u32 {
     let n = name.to_lowercase();
+    if n == q_lower {
+        return 110;
+    }
     // Punctuation-blind too: "wifi" is "Wi-Fi", "imovie" is "iMovie".
     let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let (ns, qs) = (squash(&n), squash(q_lower));
-    if n == q_lower || (!qs.is_empty() && ns == qs) {
+    if !qs.is_empty() && ns == qs {
         110
     } else if n.starts_with(q_lower) || (!qs.is_empty() && ns.starts_with(&qs)) {
         50
@@ -882,6 +1122,37 @@ mod tests {
         let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
         let mut m = Matcher::new(MatchConfig::DEFAULT.match_paths());
         path_score(&pattern, path, &mut m, &mut Vec::new(), &mut Vec::new())
+    }
+
+    #[test]
+    fn web_search_right_away() {
+        let home = std::env::temp_dir().join(format!("glint-web-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let engine = crate::rankspec::fixture_engine(&Default::default(), &home).unwrap();
+        let item = engine.web_search(0, " share buybacks ").unwrap();
+        assert_eq!(item.action, Action::OpenUrl("https://www.google.com/search?udm=50&q=share%20buybacks".into()));
+        assert_eq!(item.key(), None, "web searches are never written to the history");
+        assert!(engine.web_search(0, "  ").is_none());
+        assert_eq!(engine.web_search(2, "lofi").unwrap().action, Action::OpenUrl("https://www.youtube.com/results?search_query=lofi".into()));
+        assert!(engine.web_search(3, "lofi").is_none());
+        assert_eq!(engine.web_keys().collect::<Vec<_>>(), [("⌘G", "Google AI"), ("⇧⌘G", "Google"), ("⌘Y", "YouTube")]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn goes_to_addresses() {
+        let home = std::env::temp_dir().join(format!("glint-go-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let fixture = crate::rankspec::Fixture { sites: vec![("bfss".into(), "https://www.example.edu/bfss".into())], ..Default::default() };
+        let engine = crate::rankspec::fixture_engine(&fixture, &home).unwrap();
+        let url = |t: &str| engine.go_to(t).map(|i| if let Action::OpenUrl(u) = i.action { u } else { String::new() });
+        assert_eq!(url("yahoo.com").as_deref(), Some("https://yahoo.com"));
+        assert_eq!(url(" yahoo ").as_deref(), Some("https://yahoo.com"));
+        assert_eq!(url("BFSS").as_deref(), Some("https://www.example.edu/bfss"), "your own site, not bfss.com");
+        assert_eq!(url("share buybacks").as_deref(), Some("https://www.google.com/search?q=share%20buybacks"));
+        assert_eq!(url("  "), None);
+        assert_eq!(engine.go_to("yahoo").unwrap().key(), None, "where you go is never written to the history");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

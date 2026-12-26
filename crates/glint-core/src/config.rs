@@ -24,6 +24,9 @@ pub struct Config {
     pub vim: VimConfig,
     /// Extra search shortcuts (`keyword = "https://…{query}"`), see `shortcuts.rs`.
     pub shortcuts: BTreeMap<String, crate::shortcuts::ShortcutConfig>,
+    /// Favorite sites (`bfss = "https://…"`): type the name, ↩ opens it.
+    pub sites: BTreeMap<String, crate::shortcuts::ShortcutConfig>,
+    pub web: WebConfig,
     /// Extra Claude actions on selected text, see `textactions.rs`.
     pub text_actions: Vec<crate::textactions::TextAction>,
 }
@@ -38,6 +41,23 @@ pub struct VimConfig {
 impl Default for VimConfig {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Search shortcuts (by keyword) offered under every query; ⌘G, ⇧⌘G
+    /// and ⌘Y run the first three right away. Empty = none.
+    pub fallback: Vec<String>,
+    /// Whose favorites to find next to `[sites]`: `"default"` (your default
+    /// browser), a browser (see `bookmarks.rs`), or `""` for none.
+    pub bookmarks: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self { fallback: vec!["ga".into(), "g".into(), "yt".into()], bookmarks: "default".into() }
     }
 }
 
@@ -176,6 +196,8 @@ impl Default for Config {
             dictionary: DictionaryConfig::default(),
             vim: VimConfig::default(),
             shortcuts: BTreeMap::new(),
+            sites: BTreeMap::new(),
+            web: WebConfig::default(),
             text_actions: Vec::new(),
         }
     }
@@ -341,10 +363,22 @@ enabled = true
 inline = true          # also offer a definition when you type a single word
 
 # Search shortcuts: "gs asset pricing" searches Google Scholar. Built in:
-# g (Google), gs (Scholar), gh (GitHub), yt, w (Wikipedia), ddg, gm (Maps), tr (Translate).
+# g (Google), ga (Google AI), gs (Scholar), gh (GitHub), yt, w (Wikipedia), ddg, gm (Maps), tr (Translate).
 [shortcuts]
 # ssrn = { name = "SSRN", url = "https://papers.ssrn.com/sol3/results.cfm?txtKey_Words={query}" }
 # g = "https://kagi.com/search?q={query}"    # override a built-in; "" removes one
+
+# Favorite sites: type the name, ↩ opens it in your browser. Your browser's own
+# favorites are found too (see [web] below); names given here come first.
+[sites]
+# bfss = "https://example.edu/bfss"
+# canvas = { name = "School Canvas", url = "https://canvas.example.edu" }   # found by either name
+
+# Web searches offered under whatever you type, by shortcut keyword; ⌘G, ⇧⌘G
+# and ⌘Y run the first three right away. [] turns them off.
+[web]
+fallback = ["ga", "g", "yt"]
+bookmarks = "default"  # your default browser's favorites; or "safari", "chrome", "brave", "edge", "vivaldi", "" for none
 
 # Claude actions on selected text (select text anywhere, open Glint, pick one).
 # Built in: fix grammar, improve writing, more professional/friendlier,

@@ -26,7 +26,7 @@ use objc2_app_kit::{
     NSFocusRingType, NSGlassEffectView, NSImage, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
     NSMenu, NSMenuItem, NSMutableParagraphStyle, NSScreen, NSScrollView, NSStatusBar, NSStatusWindowLevel,
     NSTextField, NSTextView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask, NSAttributedStringNSStringDrawing,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString, ns_string,
@@ -126,6 +126,8 @@ struct Chat {
     cwd: PathBuf,
     blocks: Vec<Block>,
     started: Option<Instant>,
+    /// Claude has begun answering the last question (so it is saved).
+    answering: bool,
     /// Set for a text action's conversation.
     text: Option<TextRun>,
 }
@@ -177,6 +179,8 @@ pub struct Controller {
     engine: RefCell<Engine>,
     st: RefCell<State>,
     icons: RefCell<HashMap<PathBuf, Retained<NSImage>>>,
+    /// Widths of footer texts, measured once each.
+    footer_widths: RefCell<HashMap<String, f64>>,
     width: f64,
     max_list_height: f64,
     hiding: Cell<bool>,
@@ -322,8 +326,8 @@ impl Controller {
         let alert = objc2_app_kit::NSAlert::new(self.mtm);
         alert.setMessageText(ns_string!("Use ⌘Space for Glint?"));
         alert.setInformativeText(ns_string!(
-            "Glint can take ⌘Space over from Spotlight and start at login. \
-             Spotlight keeps working from the menu bar.\n\n\
+            "Glint can move to your Applications folder, take ⌘Space over \
+             from Spotlight and start at login. Spotlight keeps working from the menu bar.\n\n\
              Undo any time: run `glint setup --undo` in a terminal."
         ));
         alert.addButtonWithTitle(ns_string!("Use ⌘Space"));
@@ -429,7 +433,7 @@ fn placeholder_shift(mtm: MainThreadMarker, font: &objc2_app_kit::NSFont) -> f64
 
 /// `GLINT_DEMO=<file>` plays a script against the (unfocused) panel, for
 /// recording demos (see `scripts/demo.sh`). One command per line:
-/// `type <text>`, `clear`, `down`, `up`, `tab`, `ask`, `esc`, `wait <ms>`,
+/// `type <text>`, `clear`, `down`, `up`, `tab`, `ask`, `terminal`, `esc`, `key <cmd+shift+g>`, `wait <ms>`,
 /// `wait_claude`, `mark <caption>` (printed with a Unix timestamp), `quit`.
 fn run_demo(script: String) {
     let text = std::fs::read_to_string(&script).unwrap_or_default();
@@ -476,6 +480,8 @@ fn run_demo(script: String) {
                 "up" => drop(step("up", String::new())),
                 "tab" => drop(step("tab", String::new())),
                 "ask" => drop(step("ask", String::new())),
+                "terminal" => drop(step("terminal", String::new())),
+                "key" => drop(step("key", arg.to_string())),
                 "esc" => drop(step("esc", String::new())),
                 other => eprintln!("glint demo: unknown command {other:?}"),
             }
@@ -691,7 +697,8 @@ impl Controller {
             }
         });
         let claude_cwd = paths::expand(&config.claude.cwd);
-        let engine = Engine::new(config, notify);
+        let mut engine = Engine::new(config, notify);
+        engine.sync_bookmarks(crate::actions::default_browser().as_deref());
         // Warm the login-shell PATH lookup so the first question starts instantly.
         std::thread::spawn(|| {
             claude::login_path();
@@ -721,9 +728,10 @@ impl Controller {
                 dict: None,
                 dict_hint: None,
                 help: false,
-                chat: Chat { handle: None, session_id: None, cwd: claude_cwd, blocks: Vec::new(), started: None, text: None },
+                chat: Chat { handle: None, session_id: None, cwd: claude_cwd, blocks: Vec::new(), started: None, answering: false, text: None },
             }),
             icons: RefCell::new(HashMap::new()),
+            footer_widths: RefCell::new(HashMap::new()),
             width,
             max_list_height: row_block,
             hiding: Cell::new(false),
@@ -887,6 +895,7 @@ impl Controller {
             self.panel.setFrameTopLeftPoint(NSPoint::new(x.round(), top.round()));
         }
         self.layout();
+        self.engine.borrow_mut().refresh_bookmarks();
         if passive_debug() {
             // Visible for screenshots, but never steals keyboard focus.
             self.panel.orderFrontRegardless();
@@ -984,6 +993,7 @@ impl Controller {
 
     pub fn reload(&self) {
         self.engine.borrow_mut().reload();
+        self.engine.borrow_mut().sync_bookmarks(crate::actions::default_browser().as_deref());
         self.icons.borrow_mut().clear();
         self.update_footer();
     }
@@ -1899,7 +1909,7 @@ impl Controller {
         }
         let t = Instant::now();
         let results = self.engine.borrow_mut().search(&q);
-        debug!("search {q:?}: {:?}", t.elapsed());
+        debug!("search {q:?}: {:?} (favorites: {:?})", t.elapsed(), self.engine.borrow().bookmark_count());
         self.show_results(results);
     }
 
@@ -1910,10 +1920,10 @@ impl Controller {
         let refreshed = self.engine.borrow_mut().refresh_files();
         if let Some(results) = refreshed {
             // Keep a hand-picked selection if that item is still listed.
-            let keep = if self.user_moved.get() { self.selected_item().and_then(|i| i.path().cloned()) } else { None };
+            let keep = if self.user_moved.get() { self.selected_item().map(|i| i.action) } else { None };
             self.show_results(results);
-            if let Some(path) = keep {
-                let idx = self.st.borrow().rows.iter().position(|r| r.as_ref().and_then(|i| i.path()) == Some(&path));
+            if let Some(action) = keep {
+                let idx = self.st.borrow().rows.iter().position(|r| r.as_ref().is_some_and(|i| i.action == action));
                 if let Some(idx) = idx {
                     let rows = self.build_rows();
                     self.results.set_rows(rows, Some(idx));
@@ -2006,6 +2016,8 @@ impl Controller {
             Kind::Command if item.subtitle == "Claude Code" => style::claude_color(),
             Kind::TextAction => style::claude_color(),
             Kind::Web => NSColor::systemTealColor(),
+            Kind::Site => NSColor::systemYellowColor(),
+            Kind::Address => NSColor::systemBlueColor(),
             Kind::Dictionary => NSColor::systemBrownColor(),
             Kind::Clip => NSColor::systemGrayColor(),
             _ => NSColor::systemBlueColor(),
@@ -2080,9 +2092,14 @@ impl Controller {
                     std::thread::spawn(|| check_for_update(true));
                     return;
                 }
+                CommandId::AllowBookmarks => {
+                    a::open_url("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles");
+                }
                 CommandId::OpenClaudeInTerminal => {
                     let cwd = self.st.borrow().chat.cwd.clone();
-                    a::open_terminal(&terminal, &cwd, Some("claude"));
+                    let cfg = self.engine.borrow().config.claude.clone();
+                    let (cmd, cwd) = claude::continue_in_terminal(&cfg, claude::Continue { session_id: None, cwd: &cwd, say: "" });
+                    a::open_terminal(&terminal, &cwd, Some(&cmd));
                 }
                 other => a::run_system_command(*other),
             },
@@ -2152,7 +2169,7 @@ impl Controller {
             if let Some(h) = st.chat.handle.take() {
                 h.cancel();
             }
-            st.chat = Chat { handle: None, session_id: None, cwd, blocks: Vec::new(), started: None, text: None };
+            st.chat = Chat { handle: None, session_id: None, cwd, blocks: Vec::new(), started: None, answering: false, text: None };
         }
         self.enter_claude_mode();
         if !prompt.trim().is_empty() {
@@ -2183,6 +2200,7 @@ impl Controller {
         });
         {
             let mut st = self.st.borrow_mut();
+            st.chat.answering = false;
             st.chat.blocks.push(Block::User(shown));
             match result {
                 Ok(handle) => {
@@ -2202,6 +2220,10 @@ impl Controller {
             let mut st = self.st.borrow_mut();
             let chat = &mut st.chat;
             match ev {
+                ClaudeEvent::Session(id) => {
+                    chat.session_id = Some(id);
+                    chat.answering = true;
+                }
                 ClaudeEvent::Text(t) => match chat.blocks.last_mut() {
                     Some(Block::Assistant(s)) => s.push_str(&t),
                     _ => chat.blocks.push(Block::Assistant(t)),
@@ -2321,16 +2343,30 @@ impl Controller {
         self.claude_text.scrollRangeToVisible(NSRange::new(len, 0));
     }
 
+    /// ⌘↩: the same chat in your terminal, with what you had typed. An
+    /// answer in progress stops here and goes on there.
     fn continue_in_terminal(&self) {
-        let (cwd, id, terminal) = {
-            let st = self.st.borrow();
-            (st.chat.cwd.clone(), st.chat.session_id.clone(), self.engine.borrow().config.claude.terminal.clone())
-        };
-        let cmd = match id {
-            Some(id) => format!("claude --resume {}", crate::actions::sh_quote(&id)),
-            None => "claude".into(),
-        };
-        crate::actions::open_terminal(&terminal, &cwd, Some(&cmd));
+        let mut say = self.field.stringValue().to_string();
+        let running = self.st.borrow_mut().chat.handle.take();
+        let interrupted = running.is_some();
+        if let Some(h) = running {
+            h.cancel();
+        }
+        let st = self.st.borrow();
+        let chat = &st.chat;
+        if interrupted && !chat.answering {
+            // Too early to be in the session: ask it again there.
+            let question = chat.blocks.iter().rev().find_map(|b| if let Block::User(q) = b { Some(q.as_str()) } else { None });
+            say = format!("{}\n\n{say}", question.unwrap_or(""));
+        } else if interrupted && say.trim().is_empty() {
+            say = "Continue.".into();
+        }
+        let cfg = self.engine.borrow().config.claude.clone();
+        let (cmd, cwd) =
+            claude::continue_in_terminal(&cfg, claude::Continue { session_id: chat.session_id.as_deref(), cwd: &chat.cwd, say: &say });
+        drop(st);
+        crate::actions::open_terminal(&cfg.terminal, &cwd, Some(&cmd));
+        self.field.setStringValue(ns_string!(""));
         self.hide();
     }
 
@@ -2340,9 +2376,10 @@ impl Controller {
 
     /// Returns `true` if the key was handled (and must not reach the field).
     fn handle_key(&self, ev: &NSEvent) -> bool {
-        if !self.panel.isKeyWindow() {
-            return false;
-        }
+        self.panel.isKeyWindow() && self.on_key(ev)
+    }
+
+    fn on_key(&self, ev: &NSEvent) -> bool {
         let mods = Mods::from(ev.modifierFlags());
         let chars = ev.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
         let mode = self.st.borrow().mode;
@@ -2458,6 +2495,14 @@ impl Controller {
             "down" => self.move_selection(1),
             "up" => self.move_selection(-1),
             "tab" => self.tab(),
+            "terminal" => self.continue_in_terminal(),
+            "key" => {
+                if let Some(ev) = demo_key(arg)
+                    && !self.on_key(&ev)
+                {
+                    eprintln!("glint demo: nothing handles {arg}");
+                }
+            }
             "ask" => {
                 let text = self.field.stringValue().to_string();
                 self.field.setStringValue(ns_string!(""));
@@ -2512,6 +2557,22 @@ impl Controller {
                 if let Some(p) = self.selected_item().and_then(|i| i.path().cloned()) {
                     crate::actions::copy_to_clipboard(&p.to_string_lossy());
                     self.hide();
+                }
+            }
+            // Straight to the web, whatever the list shows: ⌘G, ⇧⌘G and ⌘Y
+            // (`WEB_KEYS`) run the first three of `[web] fallback`.
+            "g" | "y" if mods.cmd && !(chars == "y" && mods.shift) && mode == Mode::Search && !self.ex_mode.get() => {
+                let n = if chars == "y" { 2 } else { mods.shift as usize };
+                let item = self.engine.borrow().web_search(n, &self.field.stringValue().to_string());
+                if let Some(item) = item {
+                    self.activate(&item, Mods::default());
+                }
+            }
+            // A browser's own key for its address bar.
+            "l" if mods.cmd && !mods.shift && mode == Mode::Search && !self.ex_mode.get() => {
+                let item = self.engine.borrow().go_to(&self.field.stringValue().to_string());
+                if let Some(item) = item {
+                    self.activate(&item, Mods::default());
                 }
             }
             "," if mods.cmd => self.open_config(),
@@ -2585,8 +2646,8 @@ impl Controller {
         self.footer_right.setHidden(!expanded);
         self.footer_divider.setFrame(r(0.0, fy, w, 1.0));
         let lh = ui.small_font().boundingRectForFont().size.height.ceil() + 1.0;
-        self.footer_left.setFrame(r(16.0, fy + (footer - lh) / 2.0, w * 0.7, lh));
-        self.footer_right.setFrame(r(w * 0.7, fy + (footer - lh) / 2.0, w * 0.3 - 16.0, lh));
+        self.footer_left.setFrame(r(16.0, fy + (footer - lh) / 2.0, w - 32.0, lh));
+        self.footer_right.setFrame(r(w * 0.4, fy + (footer - lh) / 2.0, w * 0.6 - 16.0, lh));
         self.panel.invalidateShadow();
     }
 
@@ -2606,6 +2667,20 @@ impl Controller {
             }
         };
         (used + 2.0 * 14.0 + 4.0).clamp(150.0, CLAUDE_PANE_HEIGHT)
+    }
+
+    fn footer_width(&self, text: &str) -> f64 {
+        if let Some(w) = self.footer_widths.borrow().get(text) {
+            return *w;
+        }
+        let ui = style::ui();
+        let w = style::attributed(text, &style::attrs(&ui.small_font(), &ui.dim, None)).size().width;
+        let mut cache = self.footer_widths.borrow_mut();
+        if cache.len() > 500 {
+            cache.clear(); // file counts change
+        }
+        cache.insert(text.to_string(), w);
+        w
     }
 
     fn update_footer(&self) {
@@ -2660,10 +2735,46 @@ impl Controller {
             hints = vec![("↩", "run"), ("esc", "cancel"), (":h", "help")];
         } else if self.vim_on.get() {
             hints.retain(|h| h.0 != "esc");
-            hints.push(("esc", "normal mode"));
+            hints.push(("esc", "normal"));
         }
+        let mut hints: Vec<(&str, String)> = hints.into_iter().map(|(k, l)| (k, l.to_string())).collect();
+        let web = st.mode == Mode::Search && !st.help && !self.ex_mode.get() && (st.dict.is_some() || !st.rows.is_empty());
         drop(st);
         let ui = style::ui();
+        // The web keys go before `esc`, as many as fit; the file count shows
+        // when there is room left (and always while indexing).
+        let gap = self.footer_width("  ");
+        let room = self.width - 32.0 - 4.0; // a label pads its text by 2 pt a side
+        let tag_w = if normal { self.footer_width("NORMAL 2g") + gap } else { 0.0 };
+        let right_w = self.footer_width(&right) + 2.0 * gap;
+        let mut used = tag_w + hints.iter().map(|(k, l)| self.footer_width(&format!("{k} {l}")) + gap).sum::<f64>();
+        let indexing = right.starts_with("indexing");
+        if web && !self.field.stringValue().to_string().trim().is_empty() {
+            let at = hints.iter().position(|h| h.0 == "esc").unwrap_or(hints.len());
+            let engine = self.engine.borrow();
+            let mut keys: Vec<(&str, String)> = engine.web_keys().map(|(key, name)| (key, name.to_lowercase())).collect();
+            // ⌘L, saying where it goes (several words: Google, like ⇧⌘G).
+            if let Some(item) = engine.go_to(&self.field.stringValue().to_string())
+                && let (Kind::Address, Action::OpenUrl(url)) = (item.kind, &item.action)
+            {
+                keys.push(("⌘L", glint_core::shortcuts::short_url(url).to_string()));
+            }
+            let width = |key: &str, label: &str| self.footer_width(&format!("{key} {label}")) + gap;
+            let room = room + gap - if indexing { right_w } else { 0.0 };
+            for (i, (key, mut label)) in keys.into_iter().enumerate() {
+                if key == "⌘L" && used + width(key, &label) > room {
+                    label = "site".into(); // the address is too long to show
+                }
+                let w = width(key, &label);
+                if used + w > room {
+                    break;
+                }
+                used += w;
+                hints.insert(at + i, (key, label));
+            }
+        }
+        let flash_w = self.flash.borrow().as_ref().map(|f| self.footer_width(f) + tag_w);
+        let right = if flash_w.unwrap_or(used - gap) + right_w <= room { right } else { String::new() };
         let keys = style::attrs(&ui.small_font(), &ui.accent, None);
         let labels = style::attrs(&ui.small_font(), &ui.dim, None);
         let out = NSMutableAttributedString::new();
@@ -2675,7 +2786,7 @@ impl Controller {
         }
         for (i, (key, label)) in hints.iter().enumerate().filter(|_| flash.is_none()) {
             if i > 0 {
-                out.appendAttributedString(&style::attributed("   ", &labels));
+                out.appendAttributedString(&style::attributed("  ", &labels));
             }
             out.appendAttributedString(&style::attributed(key, &keys));
             out.appendAttributedString(&style::attributed(&format!(" {label}"), &labels));
@@ -2700,6 +2811,38 @@ impl Controller {
     }
 }
 
+/// The key event for `cmd+l`, `cmd+shift+g`, `return`…, for scripted checks.
+fn demo_key(combo: &str) -> Option<objc2::rc::Retained<NSEvent>> {
+    let mut flags = NSEventModifierFlags::empty();
+    let mut key = "";
+    for part in combo.split('+') {
+        match part {
+            "cmd" => flags |= NSEventModifierFlags::Command,
+            "shift" => flags |= NSEventModifierFlags::Shift,
+            "opt" => flags |= NSEventModifierFlags::Option,
+            "ctrl" => flags |= NSEventModifierFlags::Control,
+            k => key = k,
+        }
+    }
+    let (chars, code) = match key {
+        "return" => ("\r", 36),
+        k => (k, 0), // letters are matched by character
+    };
+    let chars = NSString::from_str(chars);
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        objc2_app_kit::NSEventType::KeyDown,
+        NSPoint::new(0.0, 0.0),
+        flags,
+        0.0,
+        0,
+        None,
+        &chars,
+        &chars,
+        false,
+        code,
+    )
+}
+
 fn accessory(item: &Item) -> String {
     let text = accessory_label(item);
     if style::ui().terminal { text.to_lowercase() } else { text }
@@ -2719,6 +2862,8 @@ fn accessory_label(item: &Item) -> String {
         Kind::Calculator => "Copy".into(),
         Kind::Claude => "⇥".into(),
         Kind::Web => "Web".into(),
+        Kind::Site => "Site".into(),
+        Kind::Address => "Address".into(),
         Kind::TextAction => "Claude".into(),
         Kind::Clip => String::new(),
         Kind::Dictionary => "Define".into(),
@@ -2727,17 +2872,19 @@ fn accessory_label(item: &Item) -> String {
 
 fn hints(item: &Item) -> Vec<(&'static str, &'static str)> {
     match item.kind {
-        Kind::Application => vec![("↩", "open"), ("⌘↩", "new instance"), ("⌥↩", "reveal"), ("⇥", "ask claude")],
-        Kind::Folder => vec![("↩", "open"), ("⌘↩", "terminal here"), ("⌥↩", "reveal"), ("⇥", "ask claude here")],
-        Kind::File => vec![("↩", "open"), ("⌘↩", "new instance"), ("⌥↩", "reveal"), ("⇧⌘C", "copy path")],
+        // Short, to leave room for the web keys.
+        Kind::Application => vec![("↩", "open"), ("⌘↩", "new"), ("⌥↩", "reveal"), ("⇥", "claude")],
+        Kind::Folder => vec![("↩", "open"), ("⌘↩", "terminal"), ("⌥↩", "reveal"), ("⇥", "claude")],
+        Kind::File => vec![("↩", "open"), ("⌘↩", "new"), ("⌥↩", "reveal"), ("⇧⌘C", "copy path")],
         Kind::Web if matches!(item.action, Action::Fill(_)) => vec![("↩", "then type your search")],
-        Kind::Web => vec![("↩", "search the web")],
+        Kind::Web => vec![("↩", "search in browser")],
+        Kind::Site | Kind::Address => vec![("↩", "open in browser"), ("⇥", "claude")],
         Kind::TextAction => vec![("↩", "run on the selected text")],
         Kind::Clip => vec![("↩", "paste"), ("⌘C", "copy")],
         Kind::Dictionary => vec![("↩", "full entry"), ("⇥", "ask claude")],
         Kind::Calculator => vec![("↩", "copy result")],
         Kind::Setting | Kind::Command => vec![("↩", "run")],
-        Kind::Claude => vec![("↩", "ask claude code"), ("⇥", "ask claude code")],
+        Kind::Claude => vec![("↩", "ask claude code")],
     }
 }
 

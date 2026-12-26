@@ -41,8 +41,16 @@ built in and on by default: <kbd>esc</kbd>, then `j`/`k`, `gg`/`G`, `yy`, `:q`
 - **Clipboard history.** <kbd>⌃⌘V</kbd> (or "clip"): everything you copied —
   text, files, images — searchable, pinnable; ↩ pastes. Password-manager
   copies are never recorded.
-- **Search shortcuts.** `gs asset pricing` searches Google Scholar; `g`,
-  `gh`, `yt`, `w`, `gm`, `tr` and your own in the config.
+- **The web, one key away.** Whatever you typed, <kbd>⌘G</kbd> asks Google's
+  AI Mode, <kbd>⇧⌘G</kbd> searches Google and <kbd>⌘Y</kbd> YouTube, in your
+  browser; all three are also listed under every query. `gs asset pricing` searches Google Scholar; `ga` (Google AI),
+  `g`, `gh`, `yt`, `w`, `gm`, `tr` and your own in the config.
+- **An address bar.** Type `yahoo.com` (or paste a link) and <kbd>↩</kbd> opens
+  it in your browser. <kbd>⌘L</kbd> goes there whatever the list shows, and
+  `yahoo` is enough; several words search Google.
+- **Favorite sites.** Your browser's favorites (Safari, Chrome, Brave, Edge,
+  Vivaldi), by title or address: type `canvas`, <kbd>↩</kbd> opens it. Kept in
+  sync as you add them; give the ones you use most a short name in the config.
 
 ## Benchmarks
 
@@ -68,7 +76,9 @@ Real Dropbox folder, ~99k paths, Apple M2 Max — full tables and method in
 | Calculator | `2^16+1`, `sqrt(2)*pi`, `0xff`, `12!`, `1,000 × 3` — ↩ copies |
 | System Settings | Wi-Fi, Bluetooth, Displays, Privacy & Security, … |
 | Commands | Lock Screen, Sleep, Empty Trash, Toggle Dark Mode, Restart, … |
+| Favorite sites | `[sites]` in the config, and your default browser's favorites, re-read when they change. Safari's need Full Disk Access: type `favorites` in Glint |
 | Claude Code | Any query → "Ask Claude" |
+| The web | Any query → Google AI, Google, YouTube (nothing is sent until you pick one) |
 
 ## How ranking learns
 
@@ -109,6 +119,8 @@ History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 | <kbd>⌘↩</kbd> | **New instance** (apps, documents) · terminal here (folders) | Continue in terminal (`claude --resume`) |
 | <kbd>⌥↩</kbd> | Reveal in Finder | |
 | <kbd>⇥</kbd> | Ask Claude (with a folder selected: ask *in that folder*) | |
+| <kbd>⌘G</kbd> · <kbd>⇧⌘G</kbd> · <kbd>⌘Y</kbd> | Search Google AI · Google · YouTube in the browser | |
+| <kbd>⌘L</kbd> | Open as an address: `yahoo.com`, `yahoo`, or a favorite site's name | |
 | <kbd>↑↓</kbd> <kbd>⌃N/⌃P</kbd> <kbd>⌃J/⌃K</kbd> | Move | |
 | <kbd>⌘1…9</kbd> | Open the nth result | |
 | <kbd>⇧⌘C</kbd> | Copy path | |
@@ -154,7 +166,7 @@ the first time. Without it, Glint copies and you press <kbd>⌘V</kbd>.
 
 ```sh
 brew install matthewgson/tap/glint
-glint setup          # make it your ⌘Space launcher
+glint setup          # put it in Applications and make it your ⌘Space launcher
 ```
 
 Homebrew builds Glint from source (about a minute; needs macOS 13+, and
@@ -175,6 +187,8 @@ are told when a new version is out.
 `glint setup` does it in one step, and the first time you open Glint it offers
 the same thing in a dialog:
 
+- puts Glint in `/Applications`, like any other app: a link to the one Homebrew
+  keeps, so there is a single copy and `brew upgrade` updates it,
 - turns off Spotlight's ⌘Space shortcut (applied at once, no logout;
   Spotlight still works from the menu bar),
 - sets Glint's hotkey to ⌘Space,
@@ -189,8 +203,8 @@ Raycast › Settings › General, or quit it.
 Requires Rust 1.89+.
 
 ```sh
-scripts/bundle.sh --install     # builds target/Glint.app and copies it to ~/Applications
-~/Applications/Glint.app/Contents/MacOS/glint setup
+scripts/bundle.sh --install     # builds Glint.app and puts it in /Applications
+/Applications/Glint.app/Contents/MacOS/glint setup
 ```
 
 Run `target/release/glint` from a terminal to show Glint immediately; launched
@@ -206,6 +220,14 @@ hotkey = "alt+space"
 
 [files]
 roots = ["~"]            # Dropbox is added automatically (include_dropbox = true)
+
+[sites]                  # type the name, ↩ opens it
+bfss = "https://example.edu/bfss"
+canvas = { name = "School Canvas", url = "https://canvas.example.edu" }
+
+[web]
+fallback = ["ga", "g", "yt"]   # listed under every query; ⌘G, ⇧⌘G, ⌘Y run them
+bookmarks = "default"          # your browser's favorites; "safari", "chrome", …, or "" for none
 
 [claude]
 model = "haiku"          # snappy, cheap answers for quick questions
@@ -223,7 +245,12 @@ Glint runs the real `claude` CLI headlessly
 (`claude -p … --output-format stream-json`), so everything you've configured
 for Claude Code — `CLAUDE.md`, MCP servers, permissions, hooks, model — applies.
 Each panel conversation is a genuine Claude Code session: <kbd>⌘↩</kbd> opens
-it in your terminal with `claude --resume <id>` to keep going interactively.
+it in your terminal with `claude --resume <id>` to keep going interactively,
+along with anything you had typed; an answer in progress goes on there. With
+Ghostty 1.3+ that is a new window in the Ghostty you have open (macOS asks once
+whether Glint may control it). Chats that ran in your home folder continue in
+`~/Library/Application Support/Glint/chats`: Claude Code asks once whether you
+trust it, where it would ask about the home folder every time.
 
 Tools that need approval are denied in the panel (there's no one to ask);
 allow the ones you want with `[claude] allowed_tools` or `permission_mode`.

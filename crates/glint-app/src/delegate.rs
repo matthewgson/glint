@@ -4,7 +4,7 @@
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadOnly, define_class, msg_send};
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplicationDelegate, NSControlTextEditingDelegate, NSTextFieldDelegate, NSWindowDelegate};
+use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSControlTextEditingDelegate, NSTextFieldDelegate, NSWindowDelegate};
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 
 use crate::controller;
@@ -21,6 +21,13 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _n: &NSNotification) {
             controller::start(self.mtm(), self);
+        }
+
+        /// Opened again (double-clicked in Applications) while running.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+            controller::with(|c| c.show());
+            false
         }
 
         #[unsafe(method(applicationWillTerminate:))]

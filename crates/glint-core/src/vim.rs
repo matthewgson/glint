@@ -203,6 +203,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("p", "put the clipboard in the query; in clipboard history, paste"),
             ("h", "back to search (from Claude, clipboard, a definition, help)"),
             ("⇥", "ask Claude"),
+            ("⌘G ⇧⌘G ⌘Y", "search the web for the query: Google AI, Google, YouTube"),
+            ("⌘L", "go to the query as an address: yahoo.com, or just yahoo"),
             ("q ZZ", "close"),
         ],
     ),

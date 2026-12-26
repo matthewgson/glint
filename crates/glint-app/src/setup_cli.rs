@@ -45,6 +45,7 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 
     println!("This makes Glint your ⌘Space launcher:");
+    println!("  • puts Glint in your Applications folder");
     println!("  • turns off Spotlight's ⌘Space shortcut (Spotlight itself keeps working)");
     println!("  • sets Glint's hotkey to ⌘Space");
     println!("  • starts Glint now and at login");
@@ -118,6 +119,9 @@ pub fn update(args: Vec<String>) -> i32 {
 
 /// `glint restart`: restart the running Glint (or start it).
 pub fn restart() -> i32 {
+    if let Err(e) = setup::refresh_app() {
+        eprintln!("! Couldn't update the copy in Applications: {e}");
+    }
     let domain = format!("gui/{}", unsafe { libc_getuid() });
     let agent = format!("{domain}/{AGENT_LABEL}");
     let pid = setup::running_glint();

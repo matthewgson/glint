@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use glint_core::claude::sh_quote;
 use glint_core::commands::CommandId;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSBundle, NSString, NSURL};
 
 fn file_url(path: &Path) -> objc2::rc::Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
@@ -18,9 +19,20 @@ pub fn open(path: &Path) {
 }
 
 pub fn open_url(url: &str) {
+    // Unattended checks say what would open, and leave your browser alone.
+    if std::env::var_os("GLINT_DEBUG_PIN").is_some() {
+        return eprintln!("[glint] open {url}");
+    }
     if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
+}
+
+/// Bundle id of the browser web pages open in.
+pub fn default_browser() -> Option<String> {
+    let page = NSURL::URLWithString(&NSString::from_str("https://example.com"))?;
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&page)?;
+    Some(NSBundle::bundleWithURL(&app)?.bundleIdentifier()?.to_string())
 }
 
 /// Launch a *new* instance of an application, even if it is already running
@@ -98,10 +110,6 @@ pub fn run_system_command(id: CommandId) {
     }
 }
 
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn applescript_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -118,41 +126,67 @@ fn resolve_terminal(preference: &str) -> String {
     "Terminal".into()
 }
 
+/// A window in the Ghostty that is already open (1.3 or later). Fails if none
+/// is, or if you don't let Glint control Ghostty.
+const GHOSTTY_WINDOW: &str = r#"on run argv
+  if application id "com.mitchellh.ghostty" is not running then error "not running"
+  tell application id "com.mitchellh.ghostty"
+    set c to new surface configuration
+    set initial working directory of c to item 1 of argv
+    if item 2 of argv is not "" then set command of c to item 2 of argv
+    new window with configuration c
+    activate
+  end tell
+end run"#;
+
 /// Open a new terminal window in `cwd`, optionally running `command` (a
-/// shell command line) in the user's login shell.
+/// shell command line) in the user's shell. It is an interactive login
+/// shell, like the one in any terminal window, so `.zshrc` and the PATH set
+/// there apply.
 pub fn open_terminal(preference: &str, cwd: &Path, command: Option<&str>) {
     let terminal = resolve_terminal(preference);
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let cwd_s = cwd.to_string_lossy().to_string();
-    // Run the command, then keep an interactive shell open afterwards.
-    let script = command.map(|c| format!("{c}; exec {} -l", sh_quote(&shell)));
+    // Run the command, then keep the shell open afterwards. Going to the
+    // folder here too: a Ghostty started with `open` ignores its option for it.
+    let stay = format!("exec {} -il", sh_quote(&shell));
+    let script = command.map(|c| format!("cd {} && {c}; {stay}", sh_quote(&cwd_s)));
     match terminal.to_ascii_lowercase().as_str() {
         "ghostty" => {
-            let mut args = vec!["-na".to_string(), "Ghostty".into(), "--args".into(), format!("--working-directory={cwd_s}")];
-            if let Some(s) = &script {
-                args.extend(["-e".into(), shell.clone(), "-lc".into(), s.clone()]);
-            }
-            let _ = Command::new("/usr/bin/open").args(&args).spawn();
+            let alone = script.clone().unwrap_or_else(|| format!("cd {}; {stay}", sh_quote(&cwd_s)));
+            let args = ["-na", "Ghostty", "--args", "-e", &shell, "-ilc", &alone].map(String::from);
+            let line = script.map_or(String::new(), |s| format!("{} -ilc {}", sh_quote(&shell), sh_quote(&s)));
+            // Off the main thread: macOS may first ask to let Glint do this.
+            std::thread::spawn(move || {
+                let opened = Command::new("/usr/bin/osascript")
+                    .args(["-e", GHOSTTY_WINDOW, &cwd_s, &line])
+                    .stdin(Stdio::null())
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !opened {
+                    let _ = Command::new("/usr/bin/open").args(&args).status(); // a Ghostty of its own
+                }
+            });
         }
         "wezterm" => {
             let bin = "/Applications/WezTerm.app/Contents/MacOS/wezterm";
             let mut args = vec!["start".to_string(), "--cwd".into(), cwd_s];
             if let Some(s) = &script {
-                args.extend(["--".into(), shell.clone(), "-lc".into(), s.clone()]);
+                args.extend(["--".into(), shell.clone(), "-ilc".into(), s.clone()]);
             }
             let _ = Command::new(bin).args(&args).spawn();
         }
         "kitty" => {
             let mut args = vec!["-na".to_string(), "kitty".into(), "--args".into(), "--directory".into(), cwd_s];
             if let Some(s) = &script {
-                args.extend([shell.clone(), "-lc".into(), s.clone()]);
+                args.extend([shell.clone(), "-ilc".into(), s.clone()]);
             }
             let _ = Command::new("/usr/bin/open").args(&args).spawn();
         }
         "alacritty" => {
             let mut args = vec!["-na".to_string(), "Alacritty".into(), "--args".into(), "--working-directory".into(), cwd_s];
             if let Some(s) = &script {
-                args.extend(["-e".into(), shell.clone(), "-lc".into(), s.clone()]);
+                args.extend(["-e".into(), shell.clone(), "-ilc".into(), s.clone()]);
             }
             let _ = Command::new("/usr/bin/open").args(&args).spawn();
         }

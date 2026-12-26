@@ -5,6 +5,8 @@
 //! newer and Glint was installed with Homebrew, it refreshes only Glint's tap
 //! and runs `brew upgrade matthewgson/tap/glint` in the background; the app
 //! then restarts into the new version the next time its panel is hidden.
+//! /Applications/Glint.app is a link to Homebrew's, so it needs no update; a
+//! copy built from source gives way to a newer release (`setup::refresh_app`).
 //! Installs built from source are told that an update exists.
 
 use std::path::{Path, PathBuf};
@@ -66,6 +68,12 @@ pub fn install_kind(exe: &Path) -> Install {
             }
         }
     }
+    // A copy built from source, in Applications: Homebrew's takes over when newer.
+    if app_bundle(&exe).is_some_and(|a| crate::setup::app_places().contains(&a))
+        && let Some(prefix) = crate::setup::homebrew_app().as_deref().and_then(|a| a.ancestors().nth(3))
+    {
+        return Install::Homebrew(prefix.to_path_buf());
+    }
     Install::Other
 }
 
@@ -100,6 +108,7 @@ pub fn check_and_install(exe: &Path, install: bool, log: &Path) -> Result<Outcom
     }
     // Already upgraded by an earlier run (this process is just old)?
     if brew_installed_version(&prefix).is_some_and(|v| !is_newer(&latest, &v)) {
+        crate::setup::refresh_app()?;
         return Ok(Outcome::Installed(latest));
     }
     let brew = prefix.join("bin/brew");
@@ -125,7 +134,10 @@ pub fn check_and_install(exe: &Path, install: bool, log: &Path) -> Result<Outcom
         .status()
         .map_err(|e| e.to_string())?;
     match brew_installed_version(&prefix) {
-        Some(v) if !is_newer(&latest, &v) => Ok(Outcome::Installed(v)),
+        Some(v) if !is_newer(&latest, &v) => {
+            crate::setup::refresh_app()?;
+            Ok(Outcome::Installed(v))
+        }
         // The tap may lag the release by a few minutes: try again later.
         _ if st.success() => Ok(Outcome::Available(latest)),
         _ => Err(format!("brew upgrade failed (see {})", log.display())),
@@ -137,6 +149,7 @@ pub fn check_and_install(exe: &Path, install: bool, log: &Path) -> Result<Outcom
 /// once this one has released its lock. Returns whether the caller must
 /// exit by itself.
 pub fn relaunch(exe: &Path) -> bool {
+    let _ = crate::setup::refresh_app(); // after a `brew upgrade` by hand
     let label = crate::setup::AGENT_LABEL;
     if std::env::var("XPC_SERVICE_NAME").is_ok_and(|s| s == label) {
         let uid = unsafe { getuid() };

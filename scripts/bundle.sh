@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build Glint.app (release, ad-hoc signed) into target/Glint.app.
 #   scripts/bundle.sh            # build the bundle
-#   scripts/bundle.sh --install  # ...and copy it to ~/Applications
+#   scripts/bundle.sh --install  # ...and copy it to /Applications (or ~/Applications)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,7 +28,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Glint runs system commands such as Empty Trash, Restart and Toggle Dark Mode.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Glint opens windows in your terminal and runs system commands such as Empty Trash and Restart.</string>
 </dict>
 </plist>
 PLIST
@@ -47,8 +47,14 @@ fi
 echo "Built $APP ($(du -sh "$APP" | cut -f1))"
 
 if [[ "${1:-}" == "--install" ]]; then
-  mkdir -p ~/Applications
-  rm -rf ~/Applications/Glint.app
-  cp -R "$APP" ~/Applications/
-  echo "Installed to ~/Applications/Glint.app"
+  DIR=/Applications; [ -w "$DIR" ] || { DIR=~/Applications; mkdir -p "$DIR"; }
+  if [ -e "$DIR/Glint.app" ] && ! grep -q '<string>app.glint.Glint</string>' "$DIR/Glint.app/Contents/Info.plist"; then
+    echo "$DIR/Glint.app is another app; not replacing it" >&2; exit 1
+  fi
+  rm -rf "$DIR/.Glint.app.new"
+  ditto "$APP" "$DIR/.Glint.app.new"
+  rm -rf "$DIR/Glint.app"
+  mv "$DIR/.Glint.app.new" "$DIR/Glint.app"
+  rm -rf "$APP"   # one Glint on this Mac: Spotlight would list this one too
+  echo "Installed to $DIR/Glint.app (new? run $DIR/Glint.app/Contents/MacOS/glint setup; else: glint restart)"
 fi

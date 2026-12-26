@@ -1,11 +1,14 @@
 //! Make Glint the ⌘Space launcher: `glint setup` and the first-run prompt.
 //!
-//! Three changes, all reversible with [`Setup::undo`]:
-//! 1. Spotlight's ⌘Space shortcut is turned off (symbolic hotkey 64 in
+//! Four changes, all reversible with [`Setup::undo`]:
+//! 1. Glint.app appears in /Applications, like any other app: a link to the
+//!    one Homebrew keeps, so there is a single Glint and `brew upgrade`
+//!    updates it. (Built from source, the app itself is copied there.)
+//! 2. Spotlight's ⌘Space shortcut is turned off (symbolic hotkey 64 in
 //!    `com.apple.symbolichotkeys`, the same switch as System Settings ›
 //!    Keyboard Shortcuts › Spotlight) and applied at once, without logging out.
-//! 2. Glint's hotkey becomes `cmd+space` in its config, comments kept.
-//! 3. A LaunchAgent starts Glint at login.
+//! 3. Glint's hotkey becomes `cmd+space` in its config, comments kept.
+//! 4. A LaunchAgent starts Glint at login.
 //!
 //! What was there before is saved to `setup.json`, so undo restores it
 //! exactly. Every location is a field, so tests run on scratch files.
@@ -30,6 +33,10 @@ pub struct Setup {
     pub config: PathBuf,
     pub agent: PathBuf,
     pub state: PathBuf,
+    /// Where Glint.app may go, best first (see [`app_places`]).
+    pub apps: Vec<PathBuf>,
+    /// The app Homebrew keeps, if Glint came from there.
+    pub homebrew_app: Option<PathBuf>,
     /// Re-read the shortcuts so a change applies now (`activateSettings -u`).
     pub apply_now: bool,
 }
@@ -67,6 +74,8 @@ impl Default for Setup {
             config: crate::Config::path(),
             agent: paths::home().join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist")),
             state: paths::data_dir().join("setup.json"),
+            apps: app_places(),
+            homebrew_app: homebrew_app(),
             apply_now: !sandbox,
         }
     }
@@ -186,9 +195,21 @@ impl Setup {
     }
 
     /// Turn off Spotlight's shortcut, give ⌘Space to Glint and start Glint
-    /// at login. `exe` is what the LaunchAgent runs ([`stable_exe`]).
+    /// at login. `exe` is the Glint that is running ([`stable_exe`]); its app
+    /// appears in /Applications, and the LaunchAgent runs it from there.
     pub fn apply(&self, exe: &Path) -> Result<Report, String> {
         let mut r = Report::default();
+        let exe = &match self.install_app(exe) {
+            Ok(Some(app)) => {
+                r.lines.push(format!("Glint is in your Applications folder ({}).", paths::tilde(&app)));
+                app.join(EXE_IN_APP)
+            }
+            Ok(None) => exe.to_path_buf(),
+            Err(e) => {
+                r.warnings.push(format!("Couldn't put Glint in Applications ({e}); it runs from {}.", exe.display()));
+                exe.to_path_buf()
+            }
+        };
         // Remember the state before the first setup only, so running it
         // twice doesn't make "undo" restore the setup itself.
         if !self.state.exists() {
@@ -212,6 +233,26 @@ impl Setup {
         Ok(r)
     }
 
+    /// Put the app `exe` belongs to in the first Applications folder that
+    /// takes it: Homebrew's as a link, any other as a copy. `None` if `exe`
+    /// isn't in an app (a bare `cargo run`).
+    fn install_app(&self, exe: &Path) -> Result<Option<PathBuf>, String> {
+        let Some(app) = crate::update::app_bundle(exe).filter(|a| is_glint(a)) else { return Ok(None) };
+        let same = |a: &Path, b: &Path| a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+        let homebrews = self.homebrew_app.as_ref().filter(|b| same(b, &app));
+        let mut error = String::new();
+        for place in &self.apps {
+            if *place == app {
+                return Ok(Some(app));
+            }
+            match homebrews.map_or_else(|| copy_app(&app, place), |b| link_app(b, place)) {
+                Ok(()) => return Ok(Some(place.clone())),
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
+    }
+
     /// Put back what [`apply`](Self::apply) changed.
     pub fn undo(&self) -> Result<Report, String> {
         let mut r = Report::default();
@@ -232,9 +273,125 @@ impl Setup {
             std::fs::remove_file(&self.agent).map_err(|e| e.to_string())?;
             r.lines.push("Glint no longer starts at login.".into());
         }
+        // Not without Homebrew's: then this is the only Glint.
+        if self.homebrew_app.as_ref().is_some_and(|a| is_glint(a)) {
+            for app in self.apps.iter().filter(|a| is_glint(a)) {
+                remove(app).map_err(|e| e.to_string())?;
+                r.lines.push(format!("Removed {} (Homebrew still has Glint).", paths::tilde(app)));
+            }
+        }
         let _ = std::fs::remove_file(&self.state);
         Ok(r)
     }
+}
+
+const EXE_IN_APP: &str = "Contents/MacOS/glint";
+
+/// /Applications, or ~/Applications for accounts that can't write there.
+pub fn app_places() -> Vec<PathBuf> {
+    let own = paths::home().join("Applications/Glint.app");
+    if Setup::sandboxed() { vec![own] } else { vec!["/Applications/Glint.app".into(), own] }
+}
+
+/// Homebrew's app (Apple silicon, then Intel), through the version-free link.
+pub fn homebrew_app() -> Option<PathBuf> {
+    ["/opt/homebrew", "/usr/local"]
+        .iter()
+        .filter(|p| Path::new(p).join("bin/brew").exists())
+        .map(|p| Path::new(p).join("opt/glint/Glint.app"))
+        .find(|a| a.exists())
+}
+
+/// Go back to a single Glint: a copy in Applications (built from source to
+/// try something) that is older than Homebrew's becomes a link to it. Returns
+/// whether anything changed. A copy that is as new or newer stays; so does an
+/// app of that name that isn't Glint. A link is always up to date.
+pub fn refresh_app() -> Result<bool, String> {
+    match homebrew_app() {
+        Some(brew) => replace_old_copies(&brew, &app_places()),
+        None => Ok(false),
+    }
+}
+
+fn replace_old_copies(from: &Path, places: &[PathBuf]) -> Result<bool, String> {
+    let Some(new) = app_info(from, "CFBundleShortVersionString") else { return Ok(false) };
+    let mut changed = false;
+    for app in places.iter().filter(|a| is_glint(a)) {
+        if app_info(app, "CFBundleShortVersionString").is_none_or(|old| crate::update::is_newer(&new, &old)) {
+            link_app(from, app)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// A value from the app's Info.plist (always XML: `scripts/bundle.sh` writes it).
+fn app_info(app: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
+    let rest = text.split_once(&format!("<key>{key}</key>"))?.1;
+    Some(rest.split_once("<string>")?.1.split_once("</string>")?.0.to_string())
+}
+
+fn is_glint(app: &Path) -> bool {
+    app_info(app, "CFBundleIdentifier").as_deref() == Some(AGENT_LABEL)
+}
+
+/// Our link after `brew uninstall`: it points at nothing.
+fn is_dead_link(app: &Path) -> bool {
+    !app.exists() && app.read_link().is_ok_and(|to| to.ends_with("opt/glint/Glint.app"))
+}
+
+/// Remove an app, or just the link if it is one.
+fn remove(app: &Path) -> std::io::Result<()> {
+    if app.is_symlink() { std::fs::remove_file(app) } else { std::fs::remove_dir_all(app) }
+}
+
+/// Make `to` a link to Homebrew's app.
+fn link_app(from: &Path, to: &Path) -> Result<(), String> {
+    if to.read_link().is_ok_and(|t| t == from) {
+        return Ok(());
+    }
+    put_app(to, |new| std::os::unix::fs::symlink(from, new).map_err(|e| e.to_string()))
+}
+
+/// Copy an app. `ditto` keeps the signature, and with it the permissions
+/// macOS gave Glint.
+fn copy_app(from: &Path, to: &Path) -> Result<(), String> {
+    let from = from.canonicalize().map_err(|e| format!("{}: {e}", from.display()))?;
+    put_app(to, |new| {
+        let out = Command::new("/usr/bin/ditto").arg(&from).arg(new).output().map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    })
+}
+
+/// Let `make` create the app next to `to`, then swap it in, so there is never
+/// half an app there. A running Glint keeps running the old one.
+fn put_app(to: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let had = to.symlink_metadata().is_ok();
+    if had && !is_glint(to) && !is_dead_link(to) {
+        return Err(format!("{} is another app", to.display()));
+    }
+    let dir = to.parent().ok_or("no folder")?;
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let (new, old) = (dir.join(".Glint.app.new"), dir.join(".Glint.app.old"));
+    let _ = remove(&new);
+    let _ = remove(&old);
+    if let Err(e) = make(&new) {
+        let _ = remove(&new);
+        return Err(e);
+    }
+    if had {
+        std::fs::rename(to, &old).map_err(err)?;
+    }
+    if let Err(e) = std::fs::rename(&new, to) {
+        if had {
+            let _ = std::fs::rename(&old, to);
+        }
+        return Err(err(e));
+    }
+    let _ = remove(&old);
+    Ok(())
 }
 
 /// The lock a running Glint holds; it contains its process id.
@@ -297,9 +454,89 @@ mod tests {
             config: dir.join("config.toml"),
             agent: dir.join("agent.plist"),
             state: dir.join("setup.json"),
+            apps: vec![dir.join("Applications/Glint.app")],
+            homebrew_app: None,
             apply_now: false,
         };
         (dir, s)
+    }
+
+    fn fake_app(at: &Path, id: &str, version: &str) -> PathBuf {
+        std::fs::create_dir_all(at.join("Contents/MacOS")).unwrap();
+        std::fs::write(at.join(EXE_IN_APP), version).unwrap();
+        let plist = format!(
+            "<plist><dict><key>CFBundleIdentifier</key><string>{id}</string>\n<key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+        );
+        std::fs::write(at.join("Contents/Info.plist"), plist).unwrap();
+        at.to_path_buf()
+    }
+
+    fn version(app: &Path) -> String {
+        std::fs::read_to_string(app.join(EXE_IN_APP)).unwrap()
+    }
+
+    #[test]
+    fn homebrews_app_is_linked_not_copied() {
+        let (dir, mut s) = scratch("link");
+        std::fs::write(&s.config, "").unwrap();
+        let brew = fake_app(&dir.join("opt/glint/Glint.app"), AGENT_LABEL, "0.1.1");
+        s.homebrew_app = Some(brew.clone());
+        let app = s.apps[0].clone();
+
+        // The login item runs it by its place in Applications.
+        for _ in 0..2 {
+            let r = s.apply(&brew.join(EXE_IN_APP)).unwrap();
+            assert!(r.warnings.iter().all(|w| w.contains("Raycast")), "{r:?}");
+            assert_eq!(app.read_link().unwrap(), brew);
+            assert!(std::fs::read_to_string(&s.agent).unwrap().contains(&*app.join(EXE_IN_APP).to_string_lossy()));
+        }
+        // An upgrade needs nothing.
+        fake_app(&brew, AGENT_LABEL, "0.2.0");
+        assert_eq!(version(&app), "0.2.0");
+        assert!(!replace_old_copies(&brew, &s.apps).unwrap());
+
+        // A copy built from source stays until Homebrew has something newer.
+        remove(&app).unwrap();
+        fake_app(&app, AGENT_LABEL, "0.2.0");
+        assert!(!replace_old_copies(&brew, &s.apps).unwrap());
+        assert!(!app.is_symlink());
+        fake_app(&brew, AGENT_LABEL, "0.3.0");
+        assert!(replace_old_copies(&brew, &s.apps).unwrap());
+        assert_eq!(app.read_link().unwrap(), brew);
+        let left: Vec<_> = std::fs::read_dir(app.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["Glint.app"], "nothing temporary stays behind");
+
+        // Undo removes the link, never what it points to.
+        s.undo().unwrap();
+        assert!(!app.is_symlink() && !app.exists());
+        assert_eq!(version(&brew), "0.3.0");
+
+        // Somebody else's Glint.app is never touched.
+        fake_app(&app, "com.example.Glint", "9");
+        let r = s.apply(&brew.join(EXE_IN_APP)).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("another app")), "{r:?}");
+        assert!(!replace_old_copies(&brew, &s.apps).unwrap());
+        s.undo().unwrap();
+        assert_eq!(version(&app), "9");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn built_from_source_is_copied() {
+        let (dir, s) = scratch("copy");
+        std::fs::write(&s.config, "").unwrap();
+        let built = fake_app(&dir.join("target/Glint.app"), AGENT_LABEL, "0.1.1");
+        let app = s.apps[0].clone();
+        // Over a link that `brew uninstall` left pointing at nothing, too.
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("opt/glint/Glint.app"), &app).unwrap();
+        s.apply(&built.join(EXE_IN_APP)).unwrap();
+        assert!(!app.is_symlink());
+        std::fs::remove_dir_all(&built).unwrap();
+        assert_eq!(version(&app), "0.1.1");
+        s.undo().unwrap();
+        assert!(app.exists(), "undo keeps the only Glint there is");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -324,7 +561,7 @@ mod tests {
         std::fs::write(&s.config, crate::config::DEFAULT_CONFIG).unwrap();
         assert!(s.spotlight_enabled(), "no entry means the macOS default: on");
 
-        let r = s.apply(Path::new("/opt/homebrew/opt/glint/Glint.app/Contents/MacOS/glint")).unwrap();
+        let r = s.apply(Path::new("/nonexistent/opt/glint/Glint.app/Contents/MacOS/glint")).unwrap();
         assert!(!s.spotlight_enabled());
         assert_eq!(s.config_hotkey().as_deref(), Some("cmd+space"));
         assert!(std::fs::read_to_string(&s.agent).unwrap().contains("opt/glint/Glint.app"));
