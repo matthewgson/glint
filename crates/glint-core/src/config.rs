@@ -2,7 +2,7 @@
 //! partial file is fine; unknown keys are ignored.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -20,6 +20,7 @@ pub struct Config {
     pub appearance: AppearanceConfig,
     pub update: UpdateConfig,
     pub clipboard: ClipboardConfig,
+    pub history: HistoryConfig,
     pub dictionary: DictionaryConfig,
     pub vim: VimConfig,
     /// Extra search shortcuts (`keyword = "https://…{query}"`), see `shortcuts.rs`.
@@ -104,6 +105,13 @@ impl Default for ClipboardConfig {
             ],
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct HistoryConfig {
+    /// How long questions to Claude and web searches are remembered.
+    pub keep: crate::history::Keep,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -193,6 +201,7 @@ impl Default for Config {
             appearance: AppearanceConfig::default(),
             update: UpdateConfig::default(),
             clipboard: ClipboardConfig::default(),
+            history: HistoryConfig::default(),
             dictionary: DictionaryConfig::default(),
             vim: VimConfig::default(),
             shortcuts: BTreeMap::new(),
@@ -296,6 +305,62 @@ impl Config {
     }
 }
 
+/// Set `key` in `[table]` of the config file (`""`: above the first table) to
+/// `value`, written as in TOML. Everything else stays as it is, comments too.
+/// A file that wouldn't be read back as meant is left alone.
+pub fn set_value(file: &Path, table: &str, key: &str, value: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).unwrap_or_else(|_| DEFAULT_CONFIG.to_string());
+    let out = with_value(&text, table, key, value);
+    let read = |t: &str| t.parse::<toml::Table>().map_err(|e| format!("{}: {e}", file.display()));
+    let (new, wanted) = (read(&out)?, read(&format!("{key} = {value}"))?);
+    let found = if table.is_empty() { new.get(key) } else { new.get(table).and_then(|t| t.get(key)) };
+    if found != wanted.get(key) {
+        return Err(format!("{}: can't set {key}", file.display()));
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(file, out).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn with_value(text: &str, table: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    // The table's lines: from after its header to the next header.
+    let header = |l: &String| l.trim_start().starts_with('[');
+    let start = if table.is_empty() {
+        0
+    } else {
+        let name = |l: &String| l.split('#').next().unwrap_or("").trim().trim_matches(['[', ']']).trim() == table;
+        match lines.iter().position(|l| header(l) && name(l)) {
+            Some(i) => i + 1,
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{table}]"));
+                lines.len()
+            }
+        }
+    };
+    let end = lines[start..].iter().position(header).map_or(lines.len(), |n| start + n);
+    let is_key = |l: &String| l.split_once('=').is_some_and(|(k, _)| k.trim() == key);
+    match (start..end).find(|&i| is_key(&lines[i])) {
+        Some(i) => {
+            // Keep a comment that follows the old value.
+            let old = lines[i].split_once('=').map_or("", |(_, v)| v.trim_start());
+            let after = old.strip_prefix('"').and_then(|s| s.split_once('"')).map_or(old, |(_, rest)| rest);
+            let comment = after.find('#').map_or(String::new(), |at| format!("  {}", &after[at..]));
+            lines[i] = format!("{key} = {value}{comment}");
+        }
+        None => {
+            // Under the header; at the top level, right above the first table.
+            let at = if table.is_empty() { end } else { start };
+            lines.insert(at, format!("{key} = {value}"));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
 /// Dropbox writes its sync roots (personal and/or business) to `~/.dropbox/info.json`.
 pub fn dropbox_roots() -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(paths::home().join(".dropbox/info.json")) else { return vec![] };
@@ -351,6 +416,12 @@ max_items = 500
 keep_days = 30         # pinned entries are kept forever
 # ignore_apps = ["com.1password.1password"]   # never record copies from these
 
+# What you asked Claude and searched the web for, to use again: ↑ or ⌃R in
+# the panel. Stays on this Mac. "day", "week", "month", "year", "forever", a
+# number of days, or "off".
+[history]
+keep = "day"
+
 # Vim keys. The panel opens in Insert mode (just type); esc → Normal mode:
 # j/k gg/G ⌃d/⌃u to move, l/o open, O new instance, - reveal, yy yank,
 # dd delete, m mark, h back, / search, : commands, ? help; esc again closes.
@@ -392,6 +463,7 @@ bookmarks = "default"  # your default browser's favorites; or "safari", "chrome"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::Keep;
 
     #[test]
     fn default_file_parses() {
@@ -399,5 +471,43 @@ mod tests {
         assert_eq!(cfg.hotkey, "alt+space");
         assert!(!cfg.files.exclude.is_empty(), "missing keys fall back to defaults");
         crate::hotkey::parse(&cfg.hotkey).unwrap();
+        assert_eq!(cfg.history.keep, Keep::DAY);
+    }
+
+    #[test]
+    fn history_keep() {
+        let keep = |line: &str| toml::from_str::<Config>(&format!("[history]\n{line}")).map(|c| c.history.keep).map_err(|e| e.to_string());
+        assert_eq!(keep(""), Ok(Keep::DAY));
+        assert_eq!(keep("keep = \"Month\""), Ok(Keep(30)));
+        assert_eq!(keep("keep = 14"), Ok(Keep(14)));
+        assert_eq!(keep("keep = \"off\""), Ok(Keep::OFF));
+        for wrong in ["keep = \"fortnight\"", "keep = -1", "keep = true"] {
+            assert!(keep(wrong).unwrap_err().contains("\"month\""), "says what it can be: {wrong}");
+        }
+    }
+
+    #[test]
+    fn sets_one_value_and_keeps_the_rest() {
+        let set = |text: &str| with_value(text, "history", "keep", "\"week\"");
+        // Not there yet (a config from before this setting).
+        assert_eq!(set("hotkey = \"a\"\n[files]\nkeep = 1"), "hotkey = \"a\"\n[files]\nkeep = 1\n\n[history]\nkeep = \"week\"\n");
+        assert_eq!(set("[history] # mine\n\n[files]"), "[history] # mine\nkeep = \"week\"\n\n[files]\n");
+        assert_eq!(set("[history]\n# keep = 3\nkeep = \"day\" # or \"off\"\nx = 1\n"), "[history]\n# keep = 3\nkeep = \"week\"  # or \"off\"\nx = 1\n");
+        assert_eq!(set("[history]\nkeep = 14\n"), "[history]\nkeep = \"week\"\n");
+        let all = set(DEFAULT_CONFIG);
+        assert_eq!(all, DEFAULT_CONFIG.replace("keep = \"day\"", "keep = \"week\""));
+
+        // On disk: a broken file, or one written another way, is not touched.
+        let file = std::env::temp_dir().join(format!("glint-config-{}.toml", std::process::id()));
+        for text in ["[history\nkeep = 1\n", "history = { keep = 1 }\n"] {
+            std::fs::write(&file, text).unwrap();
+            assert!(set_value(&file, "history", "keep", "\"week\"").is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        }
+        std::fs::write(&file, "").unwrap();
+        set_value(&file, "history", "keep", "14").unwrap();
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(cfg.history.keep, Keep(14));
+        std::fs::remove_file(file).unwrap();
     }
 }

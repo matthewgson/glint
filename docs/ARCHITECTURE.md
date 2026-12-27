@@ -14,11 +14,12 @@ crates/
     theme.rs      Ghostty config/theme parser
     commands.rs   built-in commands, System Settings panes
     bookmarks.rs  the browser's favorites (Safari plist, Chromium JSON)
+    history.rs    what you asked and searched for, kept for `[history] keep`
     address.rs    `yahoo.com`: what counts as an address, and ⌘L
     shortcuts.rs  web searches (`gs …`), favorite sites, searches under every query
     config.rs     ~/.config/glint/config.toml
   glint-app/    macOS front end (objc2 + AppKit)
-    controller.rs panel state machine: search mode / Claude mode, keys, layout
+    controller.rs panel state machine: search, Claude, clipboard, history; keys, layout
     views.rs      GlintPanel (non-activating NSPanel), custom-drawn ResultsView
     style.rs      terminal vs glass look; fonts, colors, metrics
     hotkey.rs     Carbon RegisterEventHotKey (no Accessibility permission)
@@ -44,6 +45,8 @@ crates/
   letters to fuzzy-match most queries.
 - **All cores.** The arena is scanned in 2k-path chunks with rayon, each keeping
   its own top 200; ~100k paths take 1–4 ms, so search is simply synchronous.
+- **History stays out of the way.** `history.jsonl` is written when you ask or
+  search, never while you type, and only its own view searches it.
 - **Favorites load off the main thread.** Opening the panel checks the
   browser's bookmark file in the background and re-reads it only if it changed.
 - **Cheap ranking.** Only the top 200 raw file matches are re-ranked

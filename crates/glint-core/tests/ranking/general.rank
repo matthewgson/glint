@@ -226,6 +226,9 @@ dark => cmd:Toggle Dark Mode
 dark mode => cmd:Toggle Dark Mode
 show desktop => cmd:Show Desktop
 quit glint => cmd:Quit Glint
+history => cmd:History                       # not Clipboard History
+hist => cmd:History
+clipboard history => cmd:Clipboard History
 
 # ---------------------------------------------------------------- calculator
 2+2 => calc:*

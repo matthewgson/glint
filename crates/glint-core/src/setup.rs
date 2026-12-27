@@ -134,39 +134,8 @@ impl Setup {
     }
 
     /// Set `hotkey` in the config, keeping everything else (comments too).
-    pub fn set_config_hotkey(&self, hotkey: &str) -> std::io::Result<()> {
-        let text = std::fs::read_to_string(&self.config).unwrap_or_else(|_| crate::config::DEFAULT_CONFIG.to_string());
-        let line = format!("hotkey = \"{hotkey}\"");
-        let mut out = Vec::new();
-        let mut done = false;
-        let mut in_table = false;
-        for l in text.lines() {
-            let t = l.trim_start();
-            if t.starts_with('[') {
-                // No top-level hotkey line: add one before the first table.
-                if !done {
-                    out.push(line.clone());
-                    done = true;
-                }
-                in_table = true;
-            }
-            let is_hotkey = !in_table && !t.starts_with('#') && t.split_once('=').is_some_and(|(k, _)| k.trim() == "hotkey");
-            if is_hotkey {
-                if !done {
-                    out.push(line.clone());
-                    done = true;
-                }
-                continue;
-            }
-            out.push(l.to_string());
-        }
-        if !done {
-            out.push(line);
-        }
-        if let Some(dir) = self.config.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&self.config, out.join("\n") + "\n")
+    pub fn set_config_hotkey(&self, hotkey: &str) -> Result<(), String> {
+        crate::config::set_value(&self.config, "", "hotkey", &format!("\"{hotkey}\""))
     }
 
     /// Write the LaunchAgent that starts `exe --background` at login.
@@ -223,7 +192,7 @@ impl Setup {
         } else {
             r.lines.push("Spotlight's ⌘Space shortcut was already off.".into());
         }
-        self.set_config_hotkey(HOTKEY).map_err(|e| e.to_string())?;
+        self.set_config_hotkey(HOTKEY)?;
         r.lines.push(format!("Glint's hotkey is ⌘Space ({}).", paths::tilde(&self.config)));
         self.install_agent(exe).map_err(|e| e.to_string())?;
         r.lines.push("Glint starts at login.".into());
@@ -266,7 +235,7 @@ impl Setup {
         }
         let previous = saved.previous_hotkey.unwrap_or_else(|| "alt+space".into());
         if self.config.exists() {
-            self.set_config_hotkey(&previous).map_err(|e| e.to_string())?;
+            self.set_config_hotkey(&previous)?;
             r.lines.push(format!("Glint's hotkey is {previous} again."));
         }
         if self.agent.exists() {

@@ -23,6 +23,8 @@ pub enum Kind {
     TextAction,
     /// A clipboard history entry.
     Clip,
+    /// Something you asked or searched for before.
+    Past,
     /// A word in the Mac's dictionaries.
     Dictionary,
 }
@@ -41,6 +43,7 @@ impl Kind {
             Kind::Address => "Address",
             Kind::TextAction => "Selected Text",
             Kind::Clip => "Clipboard History",
+            Kind::Past => "History",
             Kind::Dictionary => "Dictionary",
         }
     }
@@ -53,6 +56,8 @@ pub enum Action {
     Open(PathBuf),
     /// Open a URL (System Settings panes use `x-apple.systempreferences:`).
     OpenUrl(String),
+    /// Search the web for `query`: open `url`, at `place` ("Google AI").
+    Search { place: String, query: String, url: String },
     /// Copy text to the clipboard (calculator results).
     Copy(String),
     /// Run a built-in command.
@@ -99,13 +104,18 @@ impl Item {
     pub fn key(&self) -> Option<String> {
         match &self.action {
             Action::Open(p) => Some(p.to_string_lossy().into_owned()),
-            // Every web search has its own URL: nothing to learn, and what you
-            // search the web for doesn't belong in a file. Nor where you go.
-            Action::OpenUrl(_) if matches!(self.kind, Kind::Web | Kind::Address) => None,
+            // Where you go is your browser's to remember.
+            Action::OpenUrl(_) if self.kind == Kind::Address => None,
             Action::OpenUrl(u) => Some(format!("url:{u}")),
+            // A row of the history view, not something you search for.
+            Action::Command(CommandId::KeepHistory) => None,
             Action::Command(id) => Some(format!("cmd:{id:?}")),
             Action::TextAction(t) => Some(format!("text:{t}")),
+            Action::Fill(_) if self.kind == Kind::Past => None,
             Action::Fill(t) => Some(format!("fill:{t}")),
+            // Every web search has its own URL: nothing to learn. The history
+            // keeps them, for as long as you want (`history.rs`).
+            Action::Search { .. } => None,
             Action::Copy(_) | Action::AskClaude(_) | Action::Paste(_) => None,
         }
     }

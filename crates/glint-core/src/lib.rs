@@ -16,6 +16,7 @@ pub mod config;
 pub mod dictionary;
 pub mod files;
 pub mod frecency;
+pub mod history;
 pub mod hotkey;
 pub mod item;
 pub mod learn;

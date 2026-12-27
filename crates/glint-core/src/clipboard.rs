@@ -87,7 +87,8 @@ impl Clip {
     }
 }
 
-fn ago(secs: u64) -> String {
+/// "just now", "3 min ago", "2 d ago".
+pub(crate) fn ago(secs: u64) -> String {
     match secs {
         0..=59 => "just now".into(),
         60..=3599 => format!("{} min ago", secs / 60),

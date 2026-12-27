@@ -927,7 +927,7 @@ fn web_item(s: &Shortcut, query: &str, score: u32) -> Item {
         kind: Kind::Web,
         title: format!("Search {} for “{query}”", s.name),
         subtitle: format!("{} {}", s.keyword, url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("")),
-        action: Action::OpenUrl(url),
+        action: Action::Search { place: s.name.clone(), query: query.to_string(), url },
         icon_path: None,
         symbol: Some(if s.keyword == "ga" { "sparkle.magnifyingglass" } else { "globe" }),
         score,
@@ -1130,10 +1130,11 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let engine = crate::rankspec::fixture_engine(&Default::default(), &home).unwrap();
         let item = engine.web_search(0, " share buybacks ").unwrap();
-        assert_eq!(item.action, Action::OpenUrl("https://www.google.com/search?udm=50&q=share%20buybacks".into()));
-        assert_eq!(item.key(), None, "web searches are never written to the history");
+        let search = |place: &str, query: &str, url: &str| Action::Search { place: place.into(), query: query.into(), url: url.into() };
+        assert_eq!(item.action, search("Google AI", "share buybacks", "https://www.google.com/search?udm=50&q=share%20buybacks"));
+        assert_eq!(item.key(), None, "nothing to learn for the ranking");
         assert!(engine.web_search(0, "  ").is_none());
-        assert_eq!(engine.web_search(2, "lofi").unwrap().action, Action::OpenUrl("https://www.youtube.com/results?search_query=lofi".into()));
+        assert_eq!(engine.web_search(2, "lofi").unwrap().action, search("YouTube", "lofi", "https://www.youtube.com/results?search_query=lofi"));
         assert!(engine.web_search(3, "lofi").is_none());
         assert_eq!(engine.web_keys().collect::<Vec<_>>(), [("⌘G", "Google AI"), ("⇧⌘G", "Google"), ("⌘Y", "YouTube")]);
         let _ = std::fs::remove_dir_all(&home);
@@ -1145,13 +1146,16 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let fixture = crate::rankspec::Fixture { sites: vec![("bfss".into(), "https://www.example.edu/bfss".into())], ..Default::default() };
         let engine = crate::rankspec::fixture_engine(&fixture, &home).unwrap();
-        let url = |t: &str| engine.go_to(t).map(|i| if let Action::OpenUrl(u) = i.action { u } else { String::new() });
+        let url = |t: &str| engine.go_to(t).map(|i| match i.action {
+            Action::OpenUrl(url) | Action::Search { url, .. } => url,
+            _ => String::new(),
+        });
         assert_eq!(url("yahoo.com").as_deref(), Some("https://yahoo.com"));
         assert_eq!(url(" yahoo ").as_deref(), Some("https://yahoo.com"));
         assert_eq!(url("BFSS").as_deref(), Some("https://www.example.edu/bfss"), "your own site, not bfss.com");
         assert_eq!(url("share buybacks").as_deref(), Some("https://www.google.com/search?q=share%20buybacks"));
         assert_eq!(url("  "), None);
-        assert_eq!(engine.go_to("yahoo").unwrap().key(), None, "where you go is never written to the history");
+        assert_eq!(engine.go_to("yahoo").unwrap().key(), None, "where you go is never written down");
         let _ = std::fs::remove_dir_all(&home);
     }
 

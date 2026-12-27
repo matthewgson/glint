@@ -89,6 +89,7 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Address => "address",
         Kind::TextAction => "text",
         Kind::Clip => "clip",
+        Kind::Past => "past",
         Kind::Dictionary => "dict",
     }
 }

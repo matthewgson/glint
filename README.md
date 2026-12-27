@@ -45,6 +45,11 @@ built in and on by default: <kbd>esc</kbd>, then `j`/`k`, `gg`/`G`, `yy`, `:q`
   AI Mode, <kbd>⇧⌘G</kbd> searches Google and <kbd>⌘Y</kbd> YouTube, in your
   browser; all three are also listed under every query. `gs asset pricing` searches Google Scholar; `ga` (Google AI),
   `g`, `gh`, `yt`, `w`, `gm`, `tr` and your own in the config.
+- **History, to ask again elsewhere.** <kbd>↑</kbd> (or <kbd>⌃R</kbd>) lists
+  what you asked Claude and searched the web for: <kbd>↩</kbd> puts it back in
+  the search field, <kbd>⌘G</kbd> sends it to Google AI, <kbd>⇥</kbd> to Claude.
+  In a chat, <kbd>⌘G</kbd> sends your last question. Kept for a day on this Mac
+  only; the last row makes it a week, a month, a year or forever.
 - **An address bar.** Type `yahoo.com` (or paste a link) and <kbd>↩</kbd> opens
   it in your browser. <kbd>⌘L</kbd> goes there whatever the list shows, and
   `yahoo` is enough; several words search Google.
@@ -108,7 +113,7 @@ prefix, so `lo` ↩ locks the screen rather than logging you out.
 Over 200 ranking scenarios for everyday use are checked on every
 `cargo test`; you can write your own and check them against your real Mac
 (see [`crates/glint-core/tests/ranking`](crates/glint-core/tests/ranking/README.md)).
-History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
+What it learned lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 `frecency.tsv`); delete them to start fresh.
 
 ## Keys
@@ -119,7 +124,8 @@ History lives in `~/Library/Application Support/Glint/` (`learned.tsv`,
 | <kbd>⌘↩</kbd> | **New instance** (apps, documents) · terminal here (folders) | Continue in terminal (`claude --resume`) |
 | <kbd>⌥↩</kbd> | Reveal in Finder | |
 | <kbd>⇥</kbd> | Ask Claude (with a folder selected: ask *in that folder*) | |
-| <kbd>⌘G</kbd> · <kbd>⇧⌘G</kbd> · <kbd>⌘Y</kbd> | Search Google AI · Google · YouTube in the browser | |
+| <kbd>⌘G</kbd> · <kbd>⇧⌘G</kbd> · <kbd>⌘Y</kbd> | Search Google AI · Google · YouTube in the browser | The same, with your last question (or what you typed) |
+| <kbd>↑</kbd> first thing · <kbd>⌃R</kbd> | History | History (<kbd>↑</kbd> when nothing is typed) |
 | <kbd>⌘L</kbd> | Open as an address: `yahoo.com`, `yahoo`, or a favorite site's name | |
 | <kbd>↑↓</kbd> <kbd>⌃N/⌃P</kbd> <kbd>⌃J/⌃K</kbd> | Move | |
 | <kbd>⌘1…9</kbd> | Open the nth result | |
@@ -142,17 +148,22 @@ again closes. Every view follows the same keys:
 | `j` `k` · `5j` · `gg` `G` `5G` · `⌃d` `⌃u` `⌃f` `⌃b` | move through results — or scroll Claude's answer, a definition, the help |
 | `l` `o` ↩ · `O` · `-` | open · new instance (folder: terminal there) · reveal in Finder |
 | `yy` `Y` · `p` | yank the path / result / answer / definition · put the clipboard in the query |
-| `dd` `x` · `m` · `p` | clipboard history: delete · mark (pin) · paste |
+| `dd` `x` · `m` · `p` | clipboard history: delete · mark (pin) · paste; history: `dd` forgets |
+| `⌃r` | history |
 | `i` `a` `I` `A` · `cc` `S` `/` | Insert mode · clear and type a new query |
 | `h` · `q` `ZZ` · ⇥ | back to search · close · ask Claude |
-| `:` | `:q` `:qa` `:restart` `:e` (config) `:clip` `:define word` `:update` `:reload` `:42` `:set novim` `:h` |
+| `:` | `:q` `:qa` `:restart` `:e` (config) `:clip` `:his` `:define word` `:update` `:reload` `:42` `:set novim` `:h` |
 | `?` | the cheat sheet |
 
 In Insert mode <kbd>⌃w</kbd> deletes a word, <kbd>⌃u</kbd> to the start, and
 <kbd>⌃j</kbd>/<kbd>⌃k</kbd> (or <kbd>⌃n</kbd>/<kbd>⌃p</kbd>) move the selection.
 
 **Clipboard history** (<kbd>⌃⌘V</kbd>): <kbd>↩</kbd> paste · <kbd>⌘C</kbd> copy
-only · <kbd>⌘P</kbd> pin · <kbd>⌘⌫</kbd> delete. **Text actions**: when Claude
+only · <kbd>⌘P</kbd> pin · <kbd>⌘⌫</kbd> delete. **History** (<kbd>↑</kbd>):
+<kbd>↩</kbd> reuse · <kbd>⇥</kbd> ask Claude · <kbd>⌘G</kbd> <kbd>⇧⌘G</kbd>
+<kbd>⌘Y</kbd> search the web · <kbd>⌘C</kbd> copy · <kbd>⌘⌫</kbd> forget. It holds
+questions and web searches, not what you type to find apps and files, the
+addresses you open or the text you select. **Text actions**: when Claude
 is done, <kbd>↩</kbd> on an empty field replaces your selection with the
 result, <kbd>⌘C</kbd> copies it, typing refines it. **Dictionary**
 (`define …`): <kbd>↩</kbd> open in Dictionary.app · <kbd>⌘C</kbd> copy ·
@@ -228,6 +239,9 @@ canvas = { name = "School Canvas", url = "https://canvas.example.edu" }
 [web]
 fallback = ["ga", "g", "yt"]   # listed under every query; ⌘G, ⇧⌘G, ⌘Y run them
 bookmarks = "default"          # your browser's favorites; "safari", "chrome", …, or "" for none
+
+[history]
+keep = "week"            # "day" (default), "month", "year", "forever", a number of days, or "off"
 
 [claude]
 model = "haiku"          # snappy, cheap answers for quick questions

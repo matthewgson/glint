@@ -42,6 +42,8 @@ pub enum Cmd {
     Search,
     /// `:`.
     Ex,
+    /// `<C-r>`: what you asked and searched for, as in a shell.
+    History,
     /// `?`.
     Help,
     /// `h`: back (from Claude, clipboard, a definition, help).
@@ -109,6 +111,7 @@ impl Keys {
             ("c", "c") | ("", "S") => Some(Cmd::Change),
             ("", "/") => Some(Cmd::Search),
             ("", ":") => Some(Cmd::Ex),
+            ("", "<C-r>") => Some(Cmd::History),
             ("", "?") => Some(Cmd::Help),
             ("", "h" | "<BS>") => Some(Cmd::Back),
             ("", "q" | "<Esc>") | ("Z", "Z") => Some(Cmd::Quit),
@@ -140,6 +143,8 @@ pub enum Ex {
     /// `:e`, `:config`.
     Config,
     Clipboard,
+    /// `:his`, `:history`.
+    History,
     Define(String),
     Update,
     Reload,
@@ -163,6 +168,7 @@ pub fn parse_ex(line: &str) -> Ex {
         "restart" | "res" | "source" | "so" => Ex::Restart,
         "e" | "edit" | "config" | "settings" => Ex::Config,
         "clip" | "clipboard" | "reg" | "registers" => Ex::Clipboard,
+        "his" | "history" => Ex::History,
         "define" | "def" | "dict" | "dictionary" if !arg.is_empty() => Ex::Define(arg.to_string()),
         "update" | "up" => Ex::Update,
         "reload" | "rescan" => Ex::Reload,
@@ -181,7 +187,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("esc", "Insert → Normal; in Normal, close the panel"),
             ("i a I A", "back to Insert (at the cursor, after, at the start, at the end)"),
             ("cc S /", "clear the query and type a new one"),
-            (":", "a command (:q :qa :restart :e :clip :define word :update :42 :set novim)"),
+            (":", "a command (:q :qa :restart :e :clip :his :define word :update :42 :set novim)"),
         ],
     ),
     (
@@ -204,11 +210,20 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("h", "back to search (from Claude, clipboard, a definition, help)"),
             ("⇥", "ask Claude"),
             ("⌘G ⇧⌘G ⌘Y", "search the web for the query: Google AI, Google, YouTube"),
+            ("⌃R", "history: what you asked and searched for (also ↑ before anything else)"),
             ("⌘L", "go to the query as an address: yahoo.com, or just yahoo"),
             ("q ZZ", "close"),
         ],
     ),
     ("Clipboard history", &[("dd x", "delete the entry"), ("m", "mark (pin) it")]),
+    (
+        "History",
+        &[
+            ("l ↩", "put it back in the search field"),
+            ("⇥ ⌘G ⇧⌘G ⌘Y", "send it to Claude, Google AI, Google, YouTube"),
+            ("dd x", "forget it"),
+        ],
+    ),
     ("Insert mode", &[("⌃w", "delete the word before the cursor"), ("⌃u", "delete to the start")]),
 ];
 
@@ -237,6 +252,7 @@ mod tests {
         assert_eq!(run(&["g", "x", "j"]), [Cmd::Down(1)]);
         assert_eq!(run(&["d", "j"]), []);
         // 0 alone is not a count.
+        assert_eq!(run(&["<C-r>"]), [Cmd::History]);
         assert_eq!(run(&["0", "j"]), [Cmd::Down(1)]);
         assert_eq!(run(&["1", "0", "j"]), [Cmd::Down(10)]);
     }
@@ -249,6 +265,7 @@ mod tests {
         assert_eq!(parse_ex(":define  serendipity "), Ex::Define("serendipity".into()));
         assert_eq!(parse_ex(":set novim"), Ex::Vim(false));
         assert_eq!(parse_ex(":e"), Ex::Config);
+        assert_eq!(parse_ex(":his"), Ex::History);
         assert_eq!(parse_ex(":restart"), Ex::Restart);
         assert_eq!(parse_ex(":frobnicate"), Ex::Unknown("frobnicate".into()));
         assert_eq!(parse_ex(":define"), Ex::Unknown("define".into()));
