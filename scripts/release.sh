@@ -11,6 +11,9 @@ die() { echo "release: $*" >&2; exit 1; }
 git diff --quiet && git diff --cached --quiet || die "commit or stash your changes first"
 git rev-parse -q --verify "refs/tags/v$V" >/dev/null && die "tag v$V already exists"
 command -v gh >/dev/null || die "needs the GitHub CLI (gh)"
+# Before anything is published: without the same certificate, every user would lose the permissions.
+SIGN_ID="Glint Code Signing"
+security find-identity -p codesigning | grep -qF "\"$SIGN_ID\"" || die "no certificate \"$SIGN_ID\" in the keychain"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1
 REPO=matthewgson/glint TAP_REPO=matthewgson/homebrew-tap FORMULA=matthewgson/tap/glint
 
@@ -50,7 +53,6 @@ JSON=$(ls ./*.bottle.json)
 read -r LOCAL REMOTE < <(python3 -c "import json,sys; t=list(json.load(open(sys.argv[1])).values())[0]['bottle']['tags']; t=list(t.values())[0]; print(t['local_filename'], t['filename'])" "$JSON")
 # Homebrew builds with a scratch HOME (no keychain): sign the app in the
 # bottle here, so Accessibility permission carries over between versions.
-SIGN_ID="Glint Code Signing"
 if security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGN_ID\""; then
   T=$(mktemp -d)
   tar -xzf "$LOCAL" -C "$T"
