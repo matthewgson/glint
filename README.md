@@ -170,12 +170,14 @@ result, <kbd>⌘C</kbd> copies it, typing refines it. **Dictionary**
 <kbd>↑↓</kbd> scroll · <kbd>⇥</kbd> ask Claude about the word.
 
 Pasting into other apps and reading their selection need the Accessibility
-permission (System Settings › Privacy & Security › Accessibility); Glint asks
-the first time. Without it, Glint copies and you press <kbd>⌘V</kbd>.
+permission (System Settings › Privacy & Security › Accessibility; on macOS 27
+the page is called System & App Protection Override); Glint asks the first time. Without it, Glint copies and you press <kbd>⌘V</kbd>.
 
 ## Install
 
 ```sh
+brew tap matthewgson/tap
+brew trust matthewgson/tap   # if your Homebrew has this command
 brew install matthewgson/tap/glint
 glint setup          # put it in Applications and make it your ⌘Space launcher
 ```

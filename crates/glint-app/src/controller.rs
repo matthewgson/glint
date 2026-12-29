@@ -1672,7 +1672,7 @@ impl Controller {
     /// in the app, take the text, put the clipboard back as it was.
     fn copy_selection_then(&self, action: glint_core::textactions::TextAction) {
         if !self.ensure_accessibility() {
-            self.set_placeholder("⚠︎ Allow Glint in System Settings › Privacy & Security › Accessibility, then try again");
+            self.set_placeholder("⚠︎ Allow Glint in System Settings › Privacy & Security › Accessibility (macOS 27: System & App Protection Override), then try again");
             self.field.setStringValue(ns_string!(""));
             return;
         }
