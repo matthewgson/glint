@@ -50,6 +50,17 @@ brew install -q --build-bottle "$FORMULA"
 WORK=$(mktemp -d); pushd "$WORK" >/dev/null
 brew bottle -q --json --root-url="https://github.com/$TAP_REPO/releases/download/glint-$V" "$FORMULA" >/dev/null
 JSON=$(ls ./*.bottle.json)
+# Homebrew names the bottle after the macOS that built it, and any older one would then build from source, without
+# our signature. The app itself runs on older ones.
+python3 - "$JSON" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for f in d.values():
+    (built, tag), = f["bottle"]["tags"].items()
+    tag["filename"] = tag["filename"].replace(built, "arm64_tahoe")
+    f["bottle"]["tags"] = {"arm64_tahoe": tag}
+json.dump(d, open(sys.argv[1], "w"), indent=2)
+PY
 read -r LOCAL REMOTE < <(python3 -c "import json,sys; t=list(json.load(open(sys.argv[1])).values())[0]['bottle']['tags']; t=list(t.values())[0]; print(t['local_filename'], t['filename'])" "$JSON")
 # Homebrew builds with a scratch HOME (no keychain): sign the app in the
 # bottle here, so Accessibility permission carries over between versions.
