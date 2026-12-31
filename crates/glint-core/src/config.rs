@@ -276,17 +276,22 @@ impl Config {
     /// A malformed file falls back to defaults and returns the error message
     /// so the UI can surface it.
     pub fn load() -> (Self, Option<String>) {
-        let path = Self::path();
-        match std::fs::read_to_string(&path) {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> (Self, Option<String>) {
+        match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str(&text) {
                 Ok(cfg) => (cfg, None),
                 Err(e) => (Self::default(), Some(format!("{}: {e}", path.display()))),
             },
-            Err(_) => {
-                let _ = std::fs::create_dir_all(paths::config_dir());
-                let _ = std::fs::write(&path, DEFAULT_CONFIG);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = path.parent().map(std::fs::create_dir_all);
+                let _ = std::fs::write(path, DEFAULT_CONFIG);
                 (Self::default(), None)
             }
+            // It is there, so it is yours: not a reason to write a new one.
+            Err(e) => (Self::default(), Some(format!("{}: {e}", path.display()))),
         }
     }
 
@@ -309,7 +314,10 @@ impl Config {
 /// `value`, written as in TOML. Everything else stays as it is, comments too.
 /// A file that wouldn't be read back as meant is left alone.
 pub fn set_value(file: &Path, table: &str, key: &str, value: &str) -> Result<(), String> {
-    let text = std::fs::read_to_string(file).unwrap_or_else(|_| DEFAULT_CONFIG.to_string());
+    let text = match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_CONFIG.to_string(),
+        read => read.map_err(|e| format!("{}: {e}", file.display()))?,
+    };
     let out = with_value(&text, table, key, value);
     let read = |t: &str| t.parse::<toml::Table>().map_err(|e| format!("{}: {e}", file.display()));
     let (new, wanted) = (read(&out)?, read(&format!("{key} = {value}"))?);
@@ -464,6 +472,22 @@ bookmarks = "default"  # your default browser's favorites; or "safari", "chrome"
 mod tests {
     use super::*;
     use crate::history::Keep;
+
+    #[test]
+    fn an_unreadable_config_is_not_replaced() {
+        let file = std::env::temp_dir().join(format!("glint-config-bad-{}.toml", std::process::id()));
+        let text = b"hotkey = \"cmd+space\"\n# caf\xe9\n";
+        std::fs::write(&file, text).unwrap();
+        let set = set_value(&file, "", "hotkey", "\"alt+space\"");
+        let error = Config::load_from(&file).1;
+        let after = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(set.is_err() && error.is_some());
+        assert_eq!(after, text);
+        assert!(Config::load_from(&file).1.is_none(), "a missing one is written");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), DEFAULT_CONFIG);
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn default_file_parses() {

@@ -58,6 +58,12 @@ pub fn tilde(p: &Path) -> String {
     }
 }
 
+/// One of Glint's data files ("" if there is none). A damaged byte costs its
+/// own line, not the whole file, which the next save would then replace.
+pub fn read_data(file: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned()
+}
+
 /// Where Glint keeps its state (frecency database, lock file).
 pub fn data_dir() -> PathBuf {
     let dir = home().join("Library/Application Support/Glint");

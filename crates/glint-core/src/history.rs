@@ -124,7 +124,7 @@ pub struct History {
 impl History {
     pub fn load(file: PathBuf, keep: Keep) -> Self {
         let mut entries: Vec<Entry> =
-            std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            crate::paths::read_data(&file).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         entries.sort_by_key(|e| std::cmp::Reverse(e.last));
         let mut h = Self { entries, file: Some(file), keep };
         let _ = h.prune();

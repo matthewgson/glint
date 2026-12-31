@@ -288,8 +288,12 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
         controller.past.borrow_mut().keep = history::Keep::OFF;
     }
 
-    // Clipboard history.
-    let clip_cfg = controller.engine.borrow().config.clipboard.clone();
+    // Clipboard history. With a broken config, neither its limits nor the
+    // apps to ignore are known: show what is there, delete and record nothing.
+    let mut clip_cfg = controller.engine.borrow().config.clipboard.clone();
+    if !config_ok {
+        (clip_cfg.max_items, clip_cfg.keep_days) = (usize::MAX, u64::MAX);
+    }
     if clip_cfg.enabled {
         *controller.clips.borrow_mut() = History::load(paths::data_dir().join("clipboard.jsonl"), clip_cfg.max_items, clip_cfg.keep_days);
         controller.clip_seen.set(objc2_app_kit::NSPasteboard::generalPasteboard().changeCount());
@@ -299,9 +303,11 @@ pub fn start(mtm: MainThreadMarker, delegate: &GlintDelegate) {
         let block = RcBlock::new(|_: NonNull<objc2_foundation::NSTimer>| {
             with(|c| c.poll_clipboard());
         });
-        let timer = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.4, true, &block) };
-        timer.setTolerance(0.2);
-        *controller._clip_timer.borrow_mut() = Some(timer);
+        if config_ok {
+            let timer = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.4, true, &block) };
+            timer.setTolerance(0.2);
+            *controller._clip_timer.borrow_mut() = Some(timer);
+        }
         if !clip_cfg.hotkey.is_empty() && !passive_debug() && std::env::var_os("GLINT_NO_HOTKEY").is_none() {
             match glint_core::hotkey::parse(&clip_cfg.hotkey).and_then(|hk| hotkey::register(hk, hotkey::CLIPBOARD, on_clipboard_hotkey)) {
                 Ok(reg) => *controller._clip_hotkey.borrow_mut() = Some(reg),

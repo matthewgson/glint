@@ -45,17 +45,15 @@ pub fn recency_factor(age_secs: u64) -> f64 {
 impl Frecency {
     pub fn load(file: PathBuf) -> Self {
         let mut entries = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            for line in text.lines() {
-                let mut parts = line.splitn(4, '\t');
-                let (Some(rank), Some(last), Some(kind), Some(path)) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let (Ok(rank), Ok(last_access)) = (rank.parse(), last.parse()) else { continue };
-                entries.insert(PathBuf::from(path), Entry { rank, last_access, is_dir: kind == "d" });
-            }
+        for line in crate::paths::read_data(&file).lines() {
+            let mut parts = line.splitn(4, '\t');
+            let (Some(rank), Some(last), Some(kind), Some(path)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (Ok(rank), Ok(last_access)) = (rank.parse(), last.parse()) else { continue };
+            entries.insert(PathBuf::from(path), Entry { rank, last_access, is_dir: kind == "d" });
         }
         Self { entries, file: Some(file), dirty: false }
     }

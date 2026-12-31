@@ -131,8 +131,7 @@ pub fn should_skip(types: &[String], app: &str, ignore_apps: &[String]) -> bool 
 
 impl History {
     pub fn load(file: PathBuf, max_items: usize, keep_days: u64) -> Self {
-        let mut clips: Vec<Clip> = std::fs::read_to_string(&file)
-            .unwrap_or_default()
+        let mut clips: Vec<Clip> = crate::paths::read_data(&file)
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
@@ -247,7 +246,7 @@ impl History {
     }
 
     fn prune(&mut self) {
-        let cutoff = now().saturating_sub(self.keep_days * 86_400);
+        let cutoff = now().saturating_sub(self.keep_days.saturating_mul(86_400));
         let mut kept = 0;
         let mut gone = Vec::new();
         self.clips.retain(|c| {
@@ -335,6 +334,22 @@ mod tests {
         assert_eq!(v[1].title(), "first line …");
         assert!(v[1].subtitle(now()).starts_with("Safari · just now · 3 lines"));
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_bad_byte_or_a_huge_limit_loses_nothing() {
+        let file = std::env::temp_dir().join(format!("glint-clip-bad-{}.jsonl", std::process::id()));
+        let mut h = History::load(file.clone(), 100, 30);
+        h.add(ClipKind::Text, "one", "");
+        h.add(ClipKind::Text, "two", "");
+        h.save().unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes.extend(b"{\"id\":9,\"te\xff\n");
+        std::fs::write(&file, bytes).unwrap();
+        // (2^64 / 86,400, rounded up: the product wraps around to almost 0.)
+        let kept = [30, u64::MAX, u64::MAX / 86_400 + 1].map(|days| History::load(file.clone(), 100, days).len());
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(kept, [2, 2, 2]);
     }
 
     #[test]

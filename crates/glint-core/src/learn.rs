@@ -42,15 +42,13 @@ pub fn normalize(q: &str) -> String {
 impl Learned {
     pub fn load(file: PathBuf) -> Self {
         let mut choices = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            for line in text.lines() {
-                let mut p = line.splitn(4, '\t');
-                let (Some(rank), Some(last), Some(query), Some(key)) = (p.next(), p.next(), p.next(), p.next()) else {
-                    continue;
-                };
-                let (Ok(rank), Ok(last)) = (rank.parse(), last.parse()) else { continue };
-                choices.push(Choice { query: query.into(), key: key.into(), rank, last });
-            }
+        for line in crate::paths::read_data(&file).lines() {
+            let mut p = line.splitn(4, '\t');
+            let (Some(rank), Some(last), Some(query), Some(key)) = (p.next(), p.next(), p.next(), p.next()) else {
+                continue;
+            };
+            let (Ok(rank), Ok(last)) = (rank.parse(), last.parse()) else { continue };
+            choices.push(Choice { query: query.into(), key: key.into(), rank, last });
         }
         Self { choices, file: Some(file) }
     }
