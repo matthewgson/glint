@@ -30,7 +30,7 @@ pub enum Event {
     ToolUse { name: String, detail: String },
     /// The run finished.
     Done { session_id: Option<String>, cost_usd: Option<f64>, duration_ms: Option<u64>, is_error: bool },
-    /// The process could not start or died; human-readable.
+    /// What went wrong: the process died, or its result is an error; human-readable.
     Error(String),
 }
 
@@ -152,7 +152,6 @@ pub fn ask(
 
     let mut cmd = Command::new(binary);
     cmd.arg("-p")
-        .arg(&req.prompt)
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
     if let Some(id) = &req.session_id {
         cmd.args(["--resume", id]);
@@ -170,6 +169,8 @@ pub fn ask(
         cmd.args(["--append-system-prompt", &cfg.append_system_prompt]);
     }
     cmd.args(&req.extra_args);
+    // Last, after `--`: a question may start with a dash.
+    cmd.args(["--", &req.prompt]);
     cmd.current_dir(&req.cwd)
         .env("PATH", login_path())
         .stdin(Stdio::null())
@@ -181,6 +182,12 @@ pub fn ask(
     let mut stderr = child.stderr.take().expect("piped stderr");
     let handle = Handle { child: Arc::new(Mutex::new(Some(child))) };
     let reaper = handle.clone();
+    // Read all along: with its pipe full, `claude` would wait for ever.
+    let errors = std::thread::spawn(move || {
+        let mut err = Vec::new();
+        let _ = stderr.read_to_end(&mut err);
+        String::from_utf8_lossy(&err).trim().to_string()
+    });
 
     std::thread::Builder::new()
         .name("glint-claude".into())
@@ -194,18 +201,15 @@ pub fn ask(
                     on_event(ev);
                 }
             }
-            let status = reaper.child.lock().unwrap().take().map(|mut c| c.wait());
+            let child = reaper.child.lock().unwrap().take(); // not locked while waiting
+            let status = child.map(|mut c| c.wait());
             if !finished {
-                let mut err = String::new();
-                let _ = stderr.read_to_string(&mut err);
                 match status {
                     // `None` means the run was cancelled by the user.
                     None => on_event(Event::Done { session_id: parser.session_id, cost_usd: None, duration_ms: None, is_error: false }),
-                    Some(_) => on_event(Event::Error(if err.trim().is_empty() {
-                        "claude exited without a result.".into()
-                    } else {
-                        err.trim().to_string()
-                    })),
+                    Some(_) => on_event(Event::Error(
+                        errors.join().ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "claude exited without a result.".into()),
+                    )),
                 }
             }
         })
@@ -261,12 +265,20 @@ impl StreamParser {
                     }
                 }
             }
-            Some("result") => out.push(Event::Done {
-                session_id: v["session_id"].as_str().map(String::from).or_else(|| self.session_id.clone()),
-                cost_usd: v["total_cost_usd"].as_f64(),
-                duration_ms: v["duration_ms"].as_u64(),
-                is_error: v["is_error"].as_bool().unwrap_or(false),
-            }),
+            Some("result") => {
+                let is_error = v["is_error"].as_bool().unwrap_or(false);
+                // "Not logged in · Please run /login" is said only here.
+                let why = v["result"].as_str().or_else(|| v["errors"][0].as_str()).unwrap_or("").trim();
+                if is_error && !why.is_empty() {
+                    out.push(Event::Error(why.to_string()));
+                }
+                out.push(Event::Done {
+                    session_id: v["session_id"].as_str().map(String::from).or_else(|| self.session_id.clone()),
+                    cost_usd: v["total_cost_usd"].as_f64(),
+                    duration_ms: v["duration_ms"].as_u64(),
+                    is_error,
+                });
+            }
             _ => {}
         }
         out
@@ -299,6 +311,49 @@ mod tests {
         );
         // What you typed goes along, whatever is in it.
         assert_eq!(cmd(None, "/x", " what's $HOME; `ls`? ").0, r#"'/Users/me/.local/bin/claude' -- 'what'\''s $HOME; `ls`?'"#);
+    }
+
+    /// `ask` with a shell script in place of `claude`; the events until it ends.
+    fn ask_fake(name: &str, script: &str, prompt: &str) -> Vec<Event> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("glint-claude-{name}-{}", std::process::id()));
+        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = ClaudeConfig { binary: file.to_string_lossy().into_owned(), allowed_tools: vec!["Read".into()], ..Default::default() };
+        let req = Request { prompt: prompt.into(), session_id: None, cwd: std::env::temp_dir(), extra_args: vec![] };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run = ask(&cfg, req, move |ev| drop(tx.send(ev))).unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            events.push(ev);
+        }
+        run.cancel();
+        std::fs::remove_file(file).unwrap();
+        events
+    }
+
+    #[test]
+    fn much_on_stderr_does_not_block() {
+        let script = r#"head -c 300000 /dev/zero | tr '\0' x >&2; echo '{"type":"result","is_error":false,"session_id":"a"}'"#;
+        assert!(matches!(ask_fake("stderr", script, "hi")[..], [Event::Done { is_error: false, .. }]));
+        assert_eq!(ask_fake("dies", "echo no network >&2; exit 1", "hi"), [Event::Error("no network".into())]);
+    }
+
+    #[test]
+    fn a_question_may_start_with_a_dash() {
+        // As a parser of options sees it: after `--`, and nothing follows.
+        let script = r#"while [ "$1" != -- ]; do [ $# = 0 ] && exit; shift; done; [ $# = 2 ] && echo "$2" >&2"#;
+        assert_eq!(ask_fake("dash", script, "--what does this flag do"), [Event::Error("--what does this flag do".into())]);
+    }
+
+    #[test]
+    fn says_what_went_wrong() {
+        let mut p = StreamParser::default();
+        let done = Event::Done { session_id: Some("abc".into()), cost_usd: None, duration_ms: None, is_error: true };
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"session_id":"abc","result":"Not logged in · Please run /login"}"#;
+        assert_eq!(p.feed(line), [Event::Error("Not logged in · Please run /login".into()), done.clone()]);
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"abc","errors":["No conversation found"]}"#;
+        assert_eq!(p.feed(line), [Event::Error("No conversation found".into()), done]);
     }
 
     #[test]

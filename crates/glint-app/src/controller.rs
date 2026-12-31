@@ -212,6 +212,9 @@ pub struct Controller {
     selection: RefCell<Option<String>>,
     /// Asked macOS for the Accessibility permission already (once per run).
     asked_ax: Cell<bool>,
+    /// Latest question to Claude: what a cancelled one still sends must not
+    /// end up in the next chat.
+    claude_run: Cell<u64>,
     /// Latest background dictionary lookup (older answers are dropped).
     dict_gen: Cell<u64>,
     /// Vim keys: on (config, `:set novim`), in Normal mode, pending keys,
@@ -773,6 +776,7 @@ impl Controller {
             clip_snapshot: RefCell::new(None),
             selection: RefCell::new(None),
             asked_ax: Cell::new(false),
+            claude_run: Cell::new(0),
             dict_gen: Cell::new(0),
             vim_on: Cell::new(false),
             vim_normal: Cell::new(false),
@@ -2398,6 +2402,7 @@ impl Controller {
 
     /// Start a fresh conversation (optionally in a specific folder) and ask `prompt`.
     fn start_chat(&self, prompt: String, cwd: PathBuf) {
+        self.claude_run.set(self.claude_run.get() + 1);
         {
             let mut st = self.st.borrow_mut();
             if let Some(h) = st.chat.handle.take() {
@@ -2430,9 +2435,15 @@ impl Controller {
             let req = claude::Request { prompt, session_id: st.chat.session_id.clone(), cwd: st.chat.cwd.clone(), extra_args };
             (cfg, req)
         };
-        let result = claude::ask(&cfg, req, |ev| {
+        let run = self.claude_run.get() + 1;
+        self.claude_run.set(run);
+        let result = claude::ask(&cfg, req, move |ev| {
             DispatchQueue::main().exec_async(move || {
-                with(|c| c.on_claude_event(ev));
+                with(|c| {
+                    if c.claude_run.get() == run {
+                        c.on_claude_event(ev);
+                    }
+                });
             });
         });
         {
