@@ -90,8 +90,11 @@ brew bottle -q --merge --write --no-commit "$JSON" >/dev/null
 popd >/dev/null; rm -rf "$WORK"
 git -C "$TAP" commit -qam "glint $V"
 git -C "$TAP" push -q
-# Remove build-only dependencies this step installed (rust, llvm, …).
+# Remove build-only dependencies this step installed (rust, llvm, …), but nothing
+# that was there before needs by now: the build may have upgraded that.
 NEW=$(comm -13 <(echo "$BEFORE") <(brew list --formula -1 | sort) | grep -vx glint || true)
+NEEDED=$(brew deps --union $BEFORE | sort) || NEEDED=$NEW
+NEW=$(comm -23 <(echo "$NEW") <(echo "$NEEDED"))
 [ -n "$NEW" ] && brew uninstall -q --ignore-dependencies $NEW
 
 echo "==> 4/4 Verify: reinstall from the bottle, restart Glint"
