@@ -964,6 +964,10 @@ impl Controller {
         if self.panel.isVisible() {
             self.panel.orderOut(None);
         }
+        // Half a `:` command: put the query back before anything looks at it.
+        if self.ex_mode.get() {
+            self.cancel_ex();
+        }
         let (mode, text_run) = {
             let st = self.st.borrow();
             (st.mode, st.chat.text.is_some())
@@ -982,7 +986,18 @@ impl Controller {
         self.engine.borrow_mut().save();
         self.hiding.set(false);
         if self.restart_pending.get() {
-            self.restart();
+            // Not at once: what you just chose may still have to press ⌘V
+            // or open a terminal. (Opened again by then: the next time.)
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                DispatchQueue::main().exec_async(|| {
+                    with(|c| {
+                        if c.restart_pending.get() && !c.panel.isVisible() {
+                            c.restart();
+                        }
+                    });
+                });
+            });
         }
     }
 
@@ -1791,6 +1806,9 @@ impl Controller {
         }
         if !self.panel.isVisible() || !self.panel.isKeyWindow() {
             self.show();
+        }
+        if self.ex_mode.get() {
+            self.cancel_ex();
         }
         self.enter_clipboard_mode();
     }
