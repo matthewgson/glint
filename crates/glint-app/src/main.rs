@@ -74,7 +74,12 @@ fn main() {
     // our pid so `glint setup` can restart us.
     let lock_path = glint_core::setup::lock_path();
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).expect("create lock file");
-    if lock.try_lock().is_err() {
+    // `running_glint` (setup, restart) takes the lock for an instant to look.
+    let ours = (0..10).any(|i| {
+        std::thread::sleep(std::time::Duration::from_millis(if i == 0 { 0 } else { 30 }));
+        lock.try_lock().is_ok()
+    });
+    if !ours {
         eprintln!("Glint is already running.");
         return;
     }

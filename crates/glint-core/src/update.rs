@@ -25,7 +25,7 @@ pub fn current_version() -> String {
 
 /// `v1.2.3` / `1.2.3` → (1, 2, 3); anything unparsable is (0, 0, 0).
 pub fn parse_version(v: &str) -> (u32, u32, u32) {
-    let mut it = v.trim().trim_start_matches('v').split(['.', '-', '+']).map(|p| p.parse().unwrap_or(0));
+    let mut it = v.trim().trim_start_matches('v').split(['.', '-', '+', '_']).map(|p| p.parse().unwrap_or(0));
     (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
@@ -144,40 +144,73 @@ pub fn check_and_install(exe: &Path, install: bool, log: &Path) -> Result<Outcom
     }
 }
 
-/// Start Glint again (the new version). Under launchd the agent is
-/// restarted, which also stops this process; otherwise a fresh copy starts
-/// once this one has released its lock. Returns whether the caller must
-/// exit by itself.
+/// Start Glint again (the new version). Under launchd the agent is loaded
+/// anew, which also stops this process; otherwise a fresh copy starts once
+/// this one has released its lock. Returns whether the caller must exit by
+/// itself.
 pub fn relaunch(exe: &Path) -> bool {
     let _ = crate::setup::refresh_app(); // after a `brew upgrade` by hand
-    let label = crate::setup::AGENT_LABEL;
-    if std::env::var("XPC_SERVICE_NAME").is_ok_and(|s| s == label) {
-        let uid = unsafe { getuid() };
-        let _ = Command::new("/bin/launchctl").args(["kickstart", "-k", &format!("gui/{uid}/{label}")]).spawn();
-        return false;
+    let exe = crate::setup::stable_exe(exe);
+    let agent = crate::setup::Setup::default().agent;
+    if std::env::var("XPC_SERVICE_NAME").is_ok_and(|s| s == crate::setup::AGENT_LABEL) && agent.exists() {
+        return reload_agent(&agent, &exe, std::process::id()).is_err();
     }
-    start_after_exit(&crate::setup::stable_exe(exe), std::process::id());
+    start_after_exit(&exe, std::process::id());
     true
 }
 
-/// Once process `pid` has exited (it holds the lock), start Glint from
+/// Unload the login agent, stop Glint if it still runs (process `$3`, started
+/// by hand), load the agent again; if launchd won't, open the app.
+///
+/// Not `launchctl kickstart -k`: launchd remembers the code signature of the
+/// program an agent was loaded with. After an upgrade it is another one, and
+/// macOS kills the new Glint as it starts ("Launch Constraint Violation");
+/// launchd tries again only 10 seconds later.
+const RELOAD_AGENT: &str = r#"
+"$launchctl" bootout "$1/$2"
+n=0; while "$launchctl" print "$1/$2" && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+kill "$3"
+n=0; while kill -0 "$3" && [ $n -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+for n in 1 2 3 4 5 6; do "$launchctl" bootstrap "$1" "$4" && exit 0; sleep 0.5; done
+exec /usr/bin/open "$0" --args --background
+"#;
+
+/// Start Glint from its login agent's file, in place of process `pid` (0:
+/// none). `exe` is what to open should that fail. Goes on by itself, also
+/// when it is this process that is replaced.
+pub fn reload_agent(agent: &Path, exe: &Path, pid: u32) -> std::io::Result<std::process::Child> {
+    reload_agent_with(Path::new("/bin/launchctl"), agent, exe, pid)
+}
+
+fn reload_agent_with(launchctl: &Path, agent: &Path, exe: &Path, pid: u32) -> std::io::Result<std::process::Child> {
+    let app = app_bundle(exe).unwrap_or_else(|| exe.to_path_buf());
+    let pid = if pid == 0 { String::new() } else { pid.to_string() };
+    let mut sh = detached_sh(RELOAD_AGENT);
+    sh.arg(app).arg(format!("gui/{}", unsafe { getuid() })).arg(crate::setup::AGENT_LABEL).arg(pid).arg(agent).env("launchctl", launchctl);
+    sh.spawn()
+}
+
+/// Once process `pid` has exited (it holds the lock; 0: none), start Glint from
 /// `exe`: through `open` when it lives in an app bundle, so macOS credits
 /// permissions (Accessibility) to Glint.app; otherwise the binary itself.
 pub fn start_after_exit(exe: &Path, pid: u32) {
-    let wait = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.05; done; ";
+    // (`kill -0 0` would mean our own process group, which never ends.)
+    let wait = if pid == 0 { "" } else { "while kill -0 \"$1\" 2>/dev/null; do sleep 0.05; done; " };
     let (script, target) = match app_bundle(exe) {
         Some(app) => (format!("{wait}exec /usr/bin/open \"$0\" --args --background"), app),
         None => (format!("{wait}exec \"$0\" --background"), exe.to_path_buf()),
     };
-    let _ = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(script)
-        .arg(target)
-        .arg(pid.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let _ = detached_sh(&script).arg(target).arg(pid.to_string()).spawn();
+}
+
+/// A shell that outlives us: when an agent stops, launchd also kills what is
+/// left of its process group.
+fn detached_sh(script: &str) -> Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", script]).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    sh
 }
 
 /// `/…/Glint.app/Contents/MacOS/glint` → `/…/Glint.app`.
@@ -199,6 +232,54 @@ mod tests {
         assert_eq!(app_bundle(Path::new("/usr/local/bin/glint")), None);
     }
 
+    /// With a stand-in for launchctl that writes down its calls, takes a
+    /// moment to unload, and refuses to load the first time.
+    #[test]
+    fn reloads_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("glint-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fake, log) = (dir.join("launchctl"), dir.join("log"));
+        let script = format!(
+            "#!/bin/sh\nlog='{}'\necho \"$@\" >> \"$log\"\ncase $1 in\n print) [ $(grep -c ^print \"$log\") -lt 3 ];;\n bootstrap) [ $(grep -c ^bootstrap \"$log\") -gt 1 ];;\nesac\n",
+            log.display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A Glint started by hand holds the lock: it has to go, too.
+        let mut old = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let old_pid = old.id();
+        let reaper = std::thread::spawn(move || old.wait().unwrap());
+        let status = reload_agent_with(&fake, Path::new("/x/agent.plist"), Path::new("/x/Glint.app/Contents/MacOS/glint"), old_pid).unwrap().wait().unwrap();
+        assert!(status.success());
+        assert!(!reaper.join().unwrap().success(), "stopped");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let job = format!("gui/{}", unsafe { getuid() });
+        let (service, load) = (format!("{job}/{}", crate::setup::AGENT_LABEL), format!("bootstrap {job} /x/agent.plist"));
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [&*format!("bootout {service}"), &format!("print {service}"), &format!("print {service}"), &format!("print {service}"), &load, &load]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn starts_when_nothing_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("glint-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, out) = (dir.join("glint"), dir.join("args"));
+        std::fs::write(&exe, format!("#!/bin/sh\necho \"$@\" > '{}'\n", out.display())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        start_after_exit(&exe, 0);
+        let started = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::read_to_string(&out).is_ok_and(|t| t == "--background\n")
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(started);
+    }
+
     #[test]
     fn versions_compare() {
         assert!(is_newer("0.1.1", "0.1.0"));
@@ -207,6 +288,7 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("v0.1.0", "0.1.1"));
         assert_eq!(parse_version("v1.2.3-beta"), (1, 2, 3));
+        assert!(!is_newer("0.1.4", "0.1.4_1"), "a Homebrew revision of the same version");
     }
 
     #[test]
