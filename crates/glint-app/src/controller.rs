@@ -1129,7 +1129,11 @@ impl Controller {
             126 => "<Up>".to_string(),
             51 => "<BS>".to_string(),
             _ if mods.ctrl => format!("<C-{chars}>"),
-            _ => ev.characters().map(|s| s.to_string()).unwrap_or_default(),
+            _ => {
+                let typed = ev.characters().map(|s| s.to_string()).unwrap_or_default();
+                let key = latin(ev, typed.clone());
+                if mods.shift && key != typed { key.to_uppercase() } else { key }
+            }
         };
         if key.is_empty() {
             return Some(true);
@@ -2649,7 +2653,14 @@ impl Controller {
 
     fn on_key(&self, ev: &NSEvent) -> bool {
         let mods = Mods::from(ev.modifierFlags());
-        let chars = ev.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
+        // An input method is offering candidates: ↩, esc, ⇥ and the arrows are its.
+        if !mods.cmd && self.marked_text().is_some_and(|t| picks_candidates(&t)) {
+            return false;
+        }
+        let mut chars = ev.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
+        if mods.cmd || mods.ctrl {
+            chars = latin(ev, chars);
+        }
         let mode = self.st.borrow().mode;
         if self.flash.borrow_mut().take().is_some() {
             self.update_footer();
@@ -2731,6 +2742,13 @@ impl Controller {
             _ => return self.handle_shortcut(&chars, mods, mode),
         }
         true
+    }
+
+    /// What an input method is composing in the search field.
+    fn marked_text(&self) -> Option<String> {
+        let tv = self.field.currentEditor()?.downcast::<NSTextView>().ok()?;
+        let range: NSRange = unsafe { msg_send![&*tv, markedRange] };
+        (range.length > 0 && range.location != objc2_foundation::NSNotFound as usize).then(|| tv.string().substringWithRange(range).to_string())
     }
 
     /// ⇥ in search mode: ask Claude about the query (or inside the selected
@@ -3147,6 +3165,23 @@ fn demo_key(combo: &str) -> Option<objc2::rc::Retained<NSEvent>> {
     )
 }
 
+/// The letter of a key where the layout types another script (ㅎ, п on G): what
+/// it is with ⌘ held, as in every app's shortcuts. Otherwise `typed`.
+fn latin(ev: &NSEvent, typed: String) -> String {
+    if typed.is_ascii() {
+        return typed;
+    }
+    let with_cmd = ev.charactersByApplyingModifiers(NSEventModifierFlags::Command).map(|s| s.to_string());
+    with_cmd.filter(|s| !s.is_empty() && s.is_ascii()).map_or(typed, |s| s.to_lowercase())
+}
+
+/// Is `marked` text an input method turns into something else (かな, pinyin)?
+/// Not Hangul, a syllable that is already what it will be, nor a lone accent.
+fn picks_candidates(marked: &str) -> bool {
+    let hangul = |c: char| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7ff}');
+    marked.chars().any(|c| c.is_alphabetic() && !matches!(c, '\u{2b0}'..='\u{2ff}')) && !marked.chars().any(hangul)
+}
+
 /// In the history: an entry is selected, not the last row (how long to keep it).
 fn past_selected(st: &State, results: &ResultsView) -> bool {
     results.selected().and_then(|r| st.rows.get(r)?.as_ref()).is_some_and(|i| i.kind == Kind::Past)
@@ -3208,4 +3243,19 @@ fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_methods() {
+        for text in ["にほん", "日本", "ni hao", "ㄋㄧˇ"] {
+            assert!(picks_candidates(text), "{text}");
+        }
+        for text in ["", "한", "ㅎ", "´", "ˆ"] {
+            assert!(!picks_candidates(text), "{text}");
+        }
+    }
 }
