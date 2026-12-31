@@ -16,7 +16,8 @@
 pub fn evaluate(input: &str) -> Option<f64> {
     let input = input.trim();
     let input = input.strip_prefix('=').unwrap_or(input).trim();
-    if input.is_empty() {
+    // (Longer is a pasted text, and brackets could nest too deep for the stack.)
+    if input.is_empty() || input.len() > 1000 || !commas_group_thousands(input) {
         return None;
     }
     let normalized = input.replace('×', "*").replace('÷', "/").replace(',', "");
@@ -27,6 +28,16 @@ pub fn evaluate(input: &str) -> Option<f64> {
         return None;
     }
     Some(v)
+}
+
+/// `1,234,567.5` or `12,34,567`, but not `1,5`: that may mean one and a half.
+fn commas_group_thousands(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_digit() && c != ',' && c != '.').filter(|n| n.contains(',')).all(|n| {
+        let (int, frac) = n.split_once('.').unwrap_or((n, ""));
+        let groups: Vec<usize> = int.split(',').map(str::len).collect();
+        let [first, middle @ .., last] = groups.as_slice() else { return false };
+        !frac.contains(',') && (1..=3).contains(first) && middle.iter().all(|n| (2..=3).contains(n)) && *last == 3
+    })
 }
 
 struct Parser<'a> {
@@ -329,6 +340,24 @@ mod tests {
     fn not_calculations() {
         for s in ["", "42", "pi", "safari", "x", "notes app", "1/0", "sqrt(", "hello world", "e"] {
             assert!(evaluate(s).is_none(), "{s:?} should not evaluate");
+        }
+    }
+
+    #[test]
+    fn commas_only_between_thousands() {
+        assert_eq!(ev("1,234,567.5 + 1"), 1_234_568.5);
+        assert_eq!(ev("12,34,567 + 1"), 1_234_568.0); // as written in India
+        // Elsewhere 1,5 is one and a half: no answer beats a wrong one.
+        for s in ["1,5 + 2", "3,14 * 2", "1.234,5 + 1", "1.234,567 + 1", "1,0000 + 1", "0,125 * 8,", ",5 + 1"] {
+            assert!(evaluate(s).is_none(), "{s:?} should not evaluate");
+        }
+    }
+
+    #[test]
+    fn deep_nesting() {
+        for s in ["(", "-", "2^", "sqrt(", "1("] {
+            assert!(evaluate(&s.repeat(200_000)).is_none());
+            evaluate(&format!("{}1", s.repeat(150)));
         }
     }
 
