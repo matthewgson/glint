@@ -344,7 +344,7 @@ impl Engine {
             self.apps = apps::scan();
             self.load_app_usage();
         }
-        let q = query.trim();
+        let q = &*paths::composed(query.trim());
         self.address = address::parse(q);
         self.folders_only = q.len() > 1 && q.ends_with('/');
         let q = if self.folders_only { q.trim_end_matches('/') } else { q };
@@ -969,8 +969,9 @@ fn folder_item(path: PathBuf, score: u32) -> Item {
 /// * matches that land entirely in the file name beat matches in parent
 ///   folders, and a file name that starts with the query wins outright.
 fn path_score(pattern: &Pattern, display: &str, matcher: &mut Matcher, buf: &mut Vec<char>, indices: &mut Vec<u32>) -> Option<u32> {
+    // Counted like the matches: an emoji of several characters is one.
+    let base_start = display.rfind('/').map_or(0, |i| Utf32Str::new(&display[..=i], buf).len() as u32);
     let hay = Utf32Str::new(display, buf);
-    let base_start = display.rfind('/').map_or(0, |i| display[..=i].chars().count() as u32);
     let mut total = 0u32;
     let mut all_in_base = true;
     let mut base_prefix = false;
@@ -1122,6 +1123,11 @@ mod tests {
         let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
         let mut m = Matcher::new(MatchConfig::DEFAULT.match_paths());
         path_score(&pattern, path, &mut m, &mut Vec::new(), &mut Vec::new())
+    }
+
+    #[test]
+    fn emoji_folders_rank_like_others() {
+        assert_eq!(score("notes", "🏷\u{fe0f}❤\u{fe0f}/notes.md"), score("notes", "ab/notes.md"));
     }
 
     #[test]

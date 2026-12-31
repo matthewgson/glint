@@ -53,7 +53,7 @@ impl Frecency {
                 continue;
             };
             let (Ok(rank), Ok(last_access)) = (rank.parse(), last.parse()) else { continue };
-            entries.insert(PathBuf::from(path), Entry { rank, last_access, is_dir: kind == "d" });
+            entries.insert(crate::paths::composed_path(path.into()), Entry { rank, last_access, is_dir: kind == "d" });
         }
         Self { entries, file: Some(file), dirty: false }
     }
@@ -80,7 +80,7 @@ impl Frecency {
             let line = line.trim_start();
             let Some((score, path)) = line.split_once(' ') else { continue };
             let Ok(score) = score.parse::<f64>() else { continue };
-            let path = PathBuf::from(path.trim());
+            let path = crate::paths::composed_path(path.trim().into());
             // zoxide prints score = rank * recency; store it as a rank that was
             // just accessed would overstate it, so normalise by the "this week" factor.
             let rank = score / 2.0;

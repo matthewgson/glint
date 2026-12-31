@@ -58,6 +58,58 @@ pub fn tilde(p: &Path) -> String {
     }
 }
 
+/// `s` with its letters put together (Unicode NFC). Many Mac apps save names
+/// taken apart: 한 as ㅎㅏㄴ, é as e and an accent; nobody types them like that.
+pub fn composed(s: &str) -> std::borrow::Cow<'_, str> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Range {
+        location: isize,
+        length: isize,
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: bool) -> *const c_void;
+        fn CFStringCreateMutableCopy(alloc: *const c_void, max: isize, s: *const c_void) -> *mut c_void;
+        fn CFStringNormalize(s: *mut c_void, form: isize);
+        fn CFStringGetLength(s: *const c_void) -> isize;
+        fn CFStringGetCharacters(s: *const c_void, range: Range, out: *mut u16);
+        fn CFRelease(cf: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const FORM_C: isize = 2;
+    if s.is_ascii() {
+        return s.into();
+    }
+    // SAFETY: both strings are ours, and the buffer is as long as the text.
+    let units = unsafe {
+        let cf = CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, UTF8, false);
+        if cf.is_null() {
+            return s.into();
+        }
+        let copy = CFStringCreateMutableCopy(std::ptr::null(), 0, cf);
+        CFRelease(cf);
+        CFStringNormalize(copy, FORM_C);
+        let mut units = vec![0u16; CFStringGetLength(copy) as usize];
+        CFStringGetCharacters(copy, Range { location: 0, length: units.len() as isize }, units.as_mut_ptr());
+        CFRelease(copy);
+        units
+    };
+    match String::from_utf16(&units) {
+        Ok(c) if c != s => c.into(),
+        _ => s.into(),
+    }
+}
+
+/// [`composed`], for a path. macOS's own file systems find a file by either
+/// spelling; where one doesn't, the path stays as it is.
+pub fn composed_path(path: PathBuf) -> PathBuf {
+    match path.to_str().map(composed) {
+        Some(std::borrow::Cow::Owned(c)) if Path::new(&c).symlink_metadata().is_ok() => c.into(),
+        _ => path,
+    }
+}
+
 /// One of Glint's data files ("" if there is none). A damaged byte costs its
 /// own line, not the whole file, which the next save would then replace.
 pub fn read_data(file: &Path) -> String {

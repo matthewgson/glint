@@ -56,7 +56,7 @@ fn scan_dir(dir: &Path, depth: u8, out: &mut Vec<App>) {
             continue;
         }
         if let Some(stem) = name.strip_suffix(".app") {
-            out.push(App { name: stem.to_string(), path });
+            out.push(App { name: crate::paths::composed(stem).into_owned(), path });
         } else if depth > 0 && entry.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink()) {
             scan_dir(&path, depth - 1, out);
         }

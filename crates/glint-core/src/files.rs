@@ -124,6 +124,18 @@ impl Shared {
         }
     }
 
+    /// Drop from `paths`, all under `root`, those already here.
+    fn retain_new(&self, root: u16, paths: &mut Vec<(u16, bool, String)>) {
+        let store = self.store.read().unwrap();
+        let mut new: HashSet<&str> = paths.iter().map(|p| p.2.as_str()).collect();
+        for m in store.items.iter().filter(|m| m.root == root) {
+            new.remove(store.text(m));
+        }
+        let keep: Vec<bool> = paths.iter().map(|p| new.contains(p.2.as_str())).collect();
+        let mut keep = keep.into_iter();
+        paths.retain(|_| keep.next().unwrap());
+    }
+
     fn len(&self) -> u64 {
         self.store.read().unwrap().items.len() as u64
     }
@@ -213,7 +225,11 @@ impl FileIndex {
 
         self.watcher = None;
         if cfg.watch {
-            self.watcher = watch_roots(&roots, &exclude, hidden, shared.clone());
+            let superseded = {
+                let current = current.clone();
+                move || current.load(Ordering::Relaxed) != generation
+            };
+            self.watcher = watch_roots(&roots, &exclude, (hidden, gitignore), shared.clone(), superseded);
         }
 
         std::thread::Builder::new()
@@ -222,19 +238,7 @@ impl FileIndex {
                 let start = Instant::now();
                 for (root_ix, root) in roots.iter().enumerate() {
                     let root_ix = root_ix as u16;
-                    let exclude = exclude.clone();
-                    let walker = WalkBuilder::new(root)
-                        .hidden(!hidden)
-                        .git_ignore(gitignore)
-                        .git_global(gitignore)
-                        .git_exclude(gitignore)
-                        .ignore(gitignore)
-                        .parents(false)
-                        .follow_links(false)
-                        .filter_entry(move |e| {
-                            e.depth() == 0 || !exclude.iter().any(|x| e.file_name() == x.as_str())
-                        })
-                        .build_parallel();
+                    let walker = walker(root, &exclude, hidden, gitignore, true).build_parallel();
                     walker.run(|| {
                         let mut batch = Batch { shared: shared.clone(), paths: Vec::with_capacity(BATCH) };
                         let current = current.clone();
@@ -249,8 +253,8 @@ impl FileIndex {
                             }
                             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
                             let is_package = is_dir && is_package(entry.path());
-                            let Ok(rel) = entry.path().strip_prefix(root) else { return WalkState::Continue };
-                            batch.paths.push((root_ix, is_dir && !is_package, rel.to_string_lossy().into_owned()));
+                            let Some(rel) = relative(entry.path(), root) else { return WalkState::Continue };
+                            batch.paths.push((root_ix, is_dir && !is_package, rel));
                             if batch.paths.len() >= BATCH {
                                 batch.shared.append(&mut batch.paths);
                             }
@@ -471,9 +475,44 @@ fn is_package(path: &Path) -> bool {
         .is_some_and(|e| PACKAGE_EXTS.iter().any(|p| p.eq_ignore_ascii_case(e)))
 }
 
+/// Walks `from` by the rules of the config; into `packages` only if the
+/// caller stops at them itself (a parallel walk can).
+fn walker(from: &Path, exclude: &Arc<Vec<String>>, hidden: bool, gitignore: bool, packages: bool) -> WalkBuilder {
+    let exclude = exclude.clone();
+    let mut w = WalkBuilder::new(from);
+    w.hidden(!hidden)
+        .git_ignore(gitignore)
+        .git_global(gitignore)
+        .git_exclude(gitignore)
+        .ignore(gitignore)
+        .parents(false)
+        .follow_links(false)
+        .filter_entry(move |e| {
+            e.depth() == 0
+                || !exclude.iter().any(|x| e.file_name() == x.as_str())
+                    && (packages || e.depth() == 1 || !e.path().parent().is_some_and(is_package))
+        });
+    w
+}
+
+/// `path` as the index keeps it: under its `root`, letters put together.
+fn relative(path: &Path, root: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?.to_string_lossy();
+    match crate::paths::composed(&rel) {
+        std::borrow::Cow::Owned(c) if root.join(&c).symlink_metadata().is_ok() => Some(c),
+        _ => Some(rel.into_owned()),
+    }
+}
+
 /// Start an FSEvents stream over `roots` that appends new paths (subject to
-/// the same exclusions as the walk) to the index.
-fn watch_roots(roots: &[PathBuf], exclude: &Arc<Vec<String>>, hidden: bool, shared: Arc<Shared>) -> Option<Watcher> {
+/// the same exclusions as the walk) to the index, until `superseded`.
+fn watch_roots(
+    roots: &[PathBuf],
+    exclude: &Arc<Vec<String>>,
+    (hidden, gitignore): (bool, bool),
+    shared: Arc<Shared>,
+    superseded: impl Fn() -> bool + Send + 'static,
+) -> Option<Watcher> {
     // FSEvents reports resolved paths; remember how each root was spelled.
     let (spelled, roots_ix): (Vec<(PathBuf, PathBuf)>, Vec<u16>) = roots
         .iter()
@@ -488,15 +527,34 @@ fn watch_roots(roots: &[PathBuf], exclude: &Arc<Vec<String>>, hidden: bool, shar
         .filter(|p| p.is_dir())
         .take(8)
         .collect();
-    let exclude = exclude.clone();
+    Watcher::new(real, skip, true, 0.05, on_events(spelled, roots_ix, exclude.clone(), (hidden, gitignore), shared, superseded))
+}
+
+/// `spelled`: each root as FSEvents reports it and as the user wrote it.
+fn on_events(
+    spelled: Vec<(PathBuf, PathBuf)>,
+    roots_ix: Vec<u16>,
+    exclude: Arc<Vec<String>>,
+    (hidden, gitignore): (bool, bool),
+    shared: Arc<Shared>,
+    superseded: impl Fn() -> bool + Send + 'static,
+) -> impl FnMut(Vec<watch::Event>) + Send + 'static {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut batch = Vec::new();
-    Watcher::new(real, skip, true, 0.05, move |events| {
+    move |events| {
+        // Folders to look through: only their own name was reported.
+        let mut walks: Vec<(usize, PathBuf)> = Vec::new();
         for ev in events {
-            if ev.flags & (watch::flags::ITEM_CREATED | watch::flags::ITEM_RENAMED) == 0 {
+            let lost = ev.flags & watch::flags::MUST_SCAN_SUBDIRS != 0;
+            if !lost && ev.flags & (watch::flags::ITEM_CREATED | watch::flags::ITEM_RENAMED) == 0 {
                 continue;
             }
-            let Some(path) = watch::respell(&ev.path, &spelled) else { continue };
+            let Some(path) = watch::respell(&ev.path, &spelled) else {
+                // Too much happened at once, somewhere above.
+                let below = spelled.iter().enumerate().filter(|(_, (r, _))| lost && r.starts_with(&ev.path));
+                walks.extend(below.map(|(i, (_, s))| (i, s.clone())));
+                continue;
+            };
             let Some(root_ix) = spelled.iter().position(|(_, s)| path.starts_with(s)) else { continue };
             let root = spelled[root_ix].1.as_path();
             let Ok(rel) = path.strip_prefix(root) else { continue };
@@ -516,19 +574,53 @@ fn watch_roots(roots: &[PathBuf], exclude: &Arc<Vec<String>>, hidden: bool, shar
                     break;
                 }
             }
-            if skip || target.symlink_metadata().is_err() || !seen.insert(target.clone()) {
+            if skip {
+                continue;
+            }
+            let Ok(meta) = target.symlink_metadata() else { continue };
+            // A folder moved here brings its contents without a word.
+            if meta.is_dir() && !package && ev.flags & (watch::flags::MUST_SCAN_SUBDIRS | watch::flags::ITEM_RENAMED) != 0 {
+                walks.push((root_ix, target.clone()));
+            }
+            if target == root || !seen.insert(target.clone()) {
                 continue;
             }
             let is_dir = !package && target.is_dir();
-            if let Ok(rel) = target.strip_prefix(root) {
-                batch.push((roots_ix[root_ix], is_dir, rel.to_string_lossy().into_owned()));
+            if let Some(rel) = relative(&target, root) {
+                batch.push((roots_ix[root_ix], is_dir, rel));
             }
         }
-        if !batch.is_empty() {
-            shared.append(&mut batch);
+        let mut changed = !batch.is_empty();
+        shared.append(&mut batch);
+        walks.sort();
+        walks.dedup_by(|b, a| a.0 == b.0 && b.1.starts_with(&a.1));
+        for (root_ix, dir) in walks {
+            let (root, ix) = (spelled[root_ix].1.as_path(), roots_ix[root_ix]);
+            let mut paths = Vec::new();
+            // (Unlike the full walk, this one starts below some .gitignore files.)
+            let walk = walker(&dir, &exclude, hidden, gitignore, false).parents(gitignore).build();
+            for entry in walk {
+                if superseded() {
+                    return;
+                }
+                let Ok(entry) = entry else { continue };
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+                let package = is_dir && is_package(entry.path());
+                if let Some(rel) = relative(entry.path(), root) {
+                    paths.push((ix, is_dir && !package, rel));
+                }
+            }
+            shared.retain_new(ix, &mut paths);
+            changed |= !paths.is_empty();
+            shared.append(&mut paths);
+        }
+        if changed {
             (shared.notify)();
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -597,6 +689,83 @@ mod tests {
             idx.refresh();
         }
         assert_eq!(idx.top(10).len(), 1, "watcher picked up the new file");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An index of a new folder with `dirs` in it, and what it finds.
+    fn index_of(name: &str, dirs: &[&str]) -> (PathBuf, FileIndex) {
+        let root = std::env::temp_dir().join(format!("glint-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in dirs {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let mut idx = FileIndex::new(Arc::new(|| {}));
+        idx.rebuild(&FilesConfig::default(), vec![root.clone()]);
+        wait(&idx);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        (root, idx)
+    }
+
+    /// The matches that exist, waiting up to 3 s for `n` of them.
+    fn found(idx: &mut FileIndex, query: &str, n: usize) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            idx.set_query(query);
+            let hits: Vec<String> = idx.top(50).iter().filter(|h| h.path.exists()).map(|h| h.rel.clone()).collect();
+            if hits.len() >= n || start.elapsed().as_secs() >= 3 {
+                return hits;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_renamed_folder_keeps_its_contents() {
+        let (root, mut idx) = index_of("rename", &["old/deep", "old/node_modules"]);
+        std::fs::write(root.join("old/deep/lecture_notes.md"), "").unwrap();
+        std::fs::write(root.join("old/node_modules/lecture_notes.js"), "").unwrap();
+        assert_eq!(found(&mut idx, "lecturenotes", 1), ["old/deep/lecture_notes.md"]);
+        std::fs::rename(root.join("old"), root.join("new")).unwrap();
+        assert_eq!(found(&mut idx, "lecturenotes", 1), ["new/deep/lecture_notes.md"]);
+        // There and back, with something new in it: found, and nothing twice.
+        std::fs::rename(root.join("new"), root.join("old")).unwrap();
+        std::fs::write(root.join("old/deep/lecture_slides.md"), "").unwrap();
+        assert_eq!(found(&mut idx, "lectureslides", 1).len(), 1);
+        let n = idx.shared.len();
+        std::fs::rename(root.join("old"), root.join("new")).unwrap();
+        assert_eq!(found(&mut idx, "lectureslides", 1), ["new/deep/lecture_slides.md"]);
+        assert_eq!(idx.shared.len(), n + 1, "only the new path was added");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// So much happened that FSEvents only says: look through this folder.
+    #[test]
+    fn lost_events_are_looked_up() {
+        let (root, idx) = index_of("lost", &["a/node_modules", "a/Thing.app/Contents", "b"]);
+        let shared = FileIndex::new_shared(Arc::new(|| {}));
+        let real = root.canonicalize().unwrap();
+        let mut handle = on_events(vec![(real.clone(), root.clone())], vec![0], Arc::new(FilesConfig::default().exclude), (false, true), shared.clone(), || false);
+        let mut lost = |path: &Path| {
+            handle(vec![watch::Event { path: path.into(), flags: watch::flags::MUST_SCAN_SUBDIRS }]);
+            let store = shared.store.read().unwrap();
+            let mut all: Vec<String> = store.items.iter().map(|m| store.text(m).to_string()).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(lost(&real.join("a")), ["a", "a/Thing.app"]);
+        assert_eq!(lost(Path::new("/")), ["a", "a/Thing.app", "b"], "from above the root");
+        assert_eq!(idx.len(), 3, "as the full walk finds them");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Many Mac apps save names with letters taken apart: 한 as ㅎㅏㄴ, é as
+    /// e and an accent. Nobody types them like that.
+    #[test]
+    fn finds_decomposed_names() {
+        let (root, mut idx) = index_of("nfd", &["\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"]); // 한글
+        std::fs::write(root.join("Re\u{301}sume\u{301}.pdf"), "").unwrap();
+        assert_eq!(found(&mut idx, "한글", 1), ["한글"]);
+        assert_eq!(found(&mut idx, "résumé", 1), ["Résumé.pdf"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
