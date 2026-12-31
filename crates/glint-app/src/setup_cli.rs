@@ -13,10 +13,6 @@ use glint_core::setup::{self, AGENT_LABEL, Setup};
 pub fn run(args: Vec<String>) -> i32 {
     let undo = args.iter().any(|a| a == "--undo");
     let yes = args.iter().any(|a| a == "--yes" || a == "-y");
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: glint setup [--yes] [--undo]");
-        return 0;
-    }
     let s = Setup::default();
     let domain = format!("gui/{}", unsafe { libc_getuid() });
     if undo && Setup::sandboxed() {
@@ -175,7 +171,7 @@ fn print_report(r: &setup::Report) {
 }
 
 fn fail(e: &str) -> i32 {
-    eprintln!("glint setup: {e}");
+    eprintln!("glint: {e}");
     1
 }
 
