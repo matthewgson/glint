@@ -73,6 +73,7 @@ echo "• footprint (launching Glint in the background for 20 s, no hotkey)"
 GLINT_NO_HOTKEY=1 target/release/glint --background 2>/dev/null &
 GPID=$!
 sleep 12
+kill -0 "$GPID" 2>/dev/null || { echo "Glint is already running: quit it first (or its footprint would be 0 MB)"; exit 1; }
 python3 - "$J" "$GPID" <<'PY'
 import json, re, subprocess, sys, time
 J, gpid = sys.argv[1], sys.argv[2]

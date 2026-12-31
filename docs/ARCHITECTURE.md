@@ -79,7 +79,9 @@ to run the same format against the real machine.
   are watched too, so a new install appears without a reload.
 - **Hand-drawn list.** One `drawRect:` for the visible rows — no table view,
   no per-row views or layout passes.
-- **Idle means idle.** No timers or polling: Carbon hotkey + dispatch wakeups only.
+- **Idle means idle.** Carbon hotkey + dispatch wakeups only. The one timer compares the
+  pasteboard's change count, 2.5 times a second (macOS has no notification for copies;
+  `[clipboard] enabled = false` stops it).
 
 ## Roadmap
 
@@ -88,7 +90,7 @@ to run the same format against the real machine.
   parent-pointer path arena (~20 B/file).
 - Content search via the Spotlight index (`MDQuery`) as an extra section.
 - Actions menu (⌘K): open with…, copy, move to trash, quick look.
-- Clipboard history, snippets, window management.
+- Snippets, window management.
 - Plugin API (scripts in any language, Raycast-style).
 - Launch at login via `SMAppService`; signed & notarized releases; Homebrew cask.
 

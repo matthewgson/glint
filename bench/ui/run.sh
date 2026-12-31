@@ -33,6 +33,7 @@ for _ in $(seq 1 60); do [ "$(mdfind -onlyin "$SAMPLE" 'kMDItemFSName == "*ACME*
 target/release/glint --background 2> target/bench/glint-ui.log &
 GPID=$!
 sleep 3
+kill -0 "$GPID" 2>/dev/null || { echo "Glint is already running: quit it first, this measures the one built here"; exit 1; }
 
 osascript -e 'display notification "Glint vs Raycast benchmark is typing for ~7 minutes. Move the mouse to stop it." with title "Glint benchmark"' || true
 echo "starting in 10 s — hands off the keyboard and mouse (moving the mouse stops the run)"
